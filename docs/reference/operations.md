@@ -1816,6 +1816,8 @@ printed `ln -sf`, and a failed fix was only a warning; the Cargo copy
 ran migrations either way. Before each Windows build the existing install
 destination was renamed aside, with a restore attempt on failure. Staged
 Windows runs tried Cargo up to three times with backoff; other runs tried once.
+Without a PATH match, upgrade still installed into Cargo's bin. It now
+refuses rather than creating an executable that PATH did not select.
 
 Now the preview shows the first `memhub` found on PATH and Cargo's
 destination, compared by filesystem identity (including hard links).
@@ -1829,17 +1831,26 @@ description is an additional check for an unrelated native program, not
 a signature or a guarantee that every compiled shim can be detected.
 On Windows, if the cmd (PATHEXT), PowerShell (which can see `.ps1`),
 and Git Bash (which can see an extensionless launcher) searches disagree,
-upgrade shows the possible paths and refuses even with `--yes`. Shell
+upgrade shows the possible paths and refuses even with `--yes`. A
+home-relative `~\` PATH entry before the first PowerShell match also
+blocks preview and upgrade: PowerShell can expand it to its profile
+folder, which may differ from the inherited home variables. Replace
+that entry with an absolute directory. Shell
 aliases, functions, and cached shell resolutions are not inspected;
 check what your shell runs first, and select an unambiguous native Memhub
 on PATH. Custom Cargo install roots are still refused rather than guessing.
 
 Cargo still builds with the lockfile and its normal target cache, including
 the `build.rs` model assets under `OUT_DIR` (cold builds still need the
-assets). Only the install root is disposable. Build and replacement are
-now single attempts even on a staged run. The build is staged beside the
-resolved PATH target, then
-renamed over it in one operation: a failed replacement leaves the original
+assets). Only the install root is disposable. Before building, upgrade asks
+Cargo for its effective output layout offline. Earlier, Cargo could
+overwrite the selected build output before the guarded replacement. Now,
+if the PATH entry or Cargo destination overlaps release output, including
+aliases of the executable, upgrade refuses before running the build.
+Put a standalone copy on PATH and clear any overlapping Cargo alias.
+Build and replacement are now single attempts even on a staged run.
+The build is staged beside the resolved PATH target, then renamed over
+it in one operation: a failed replacement leaves the original
 in place. Existing symlinks are kept; replacing a hard-linked entry does
 not update its other names. A distinct Cargo copy is neither created nor
 updated. An already-linked PATH entry still needs no mismatch prompt when
@@ -1849,30 +1860,54 @@ metadata. On Windows, `--allow-self-stage` still permits unattended
 self-relaunch (exit 3, result pending); it is not mismatch approval.
 Close hosts holding a lock if replacement fails; upgrade no longer moves
 locked images aside. Legacy `.old-*` leftovers still get a best-effort sweep.
+The stale Windows staging-shim sweep used to run in preflight; now it
+runs only after verified replacement, so a refusal does not remove shims.
 
 After byte verification, installed-skill resync (decision 97; below) and GC
 still run best-effort. Both the real and human dry-run reports skip GC if
 its sweep could remove the active executable. Upgrade launches the
 private Cargo artifact, not the installed name, and sends the checked
 PATH selection and build digest through a private pipe. Every
-`--finish` pass verifies the build and rechecks the PATH selection and
-bytes before opening a database. Direct or legacy invocations without
-the handoff are refused; an environment variable naming another file
+`--finish` pass verifies the build and the installed bytes, then rechecks
+the PATH selection and the identity of the file it read immediately before
+database work. This is not an atomic check across shells or processes.
+Direct or legacy invocations without the handoff are refused;
+an environment variable naming another file
 is not a handoff. This applies to the upgrade finish entry point only,
 not ordinary DB opens or other commands.
 
 From an older installation (or if unsure), build in the current source
-checkout and invoke the resulting binary directly:
+checkout and invoke the resulting binary directly. The normal
+`cargo build --release --locked` is safe for bootstrap only when you know
+its output cannot overwrite the PATH executable or Cargo destination,
+including through a link. Otherwise, set `bootstrap` to the absolute path
+of a fresh empty scratch directory and isolate both Cargo output directories:
 
 ```sh
-cargo build --release --locked
-./target/release/memhub upgrade --dry-run
-./target/release/memhub upgrade
+CARGO_BUILD_BUILD_DIR="$bootstrap" cargo build --release --locked --target-dir "$bootstrap"
+"$bootstrap/release/memhub" upgrade --dry-run
+"$bootstrap/release/memhub" upgrade
 ```
 
-Use `./target/release/memhub.exe` on Windows, or the actual output path
-if you changed Cargo's target directory or target triple. Previous
-bootstrap guidance used `cargo run --release -- upgrade`. On Windows
+In PowerShell:
+
+```powershell
+$previousBuildDir = $env:CARGO_BUILD_BUILD_DIR
+try {
+    $env:CARGO_BUILD_BUILD_DIR = $bootstrap
+    cargo build --release --locked --target-dir "$bootstrap"
+    if ($LASTEXITCODE -ne 0) { throw "Bootstrap build failed" }
+} finally {
+    $env:CARGO_BUILD_BUILD_DIR = $previousBuildDir
+}
+& "$bootstrap/release/memhub.exe" upgrade --dry-run
+& "$bootstrap/release/memhub.exe" upgrade
+```
+
+If Cargo is configured with a target triple, use the actual path under
+`$bootstrap/<triple>/release/`. This separate build can need a cold asset
+download. It does not override the cache used by the subsequent upgrade.
+Previous bootstrap guidance used `cargo run --release -- upgrade`. On Windows
 `cargo run` adds its build output to PATH and can select the source build
 instead of the user's installed executable; upgrade refuses that detected
 case. The separate Cargo build can populate the cache even when you only
@@ -2088,9 +2123,10 @@ PROJECT.md is capped at 8,000 bytes, which sits near that limit. (Before
 #300 both agents got the same handler, without the field.) The Claude
 Code handler does not carry it.
 
-The install runs in the `--finish` pass (the freshly installed binary),
-so the first upgrade from a binary that predates it still installs the
-hook. It acts only on an agent whose directory exists: if `~/.claude` or
+Before #491, the hook install ran in `--finish` from the freshly installed
+binary. It still runs in `--finish`, now from the verified private build,
+so the first upgrade from a binary that predates the hook still installs it.
+It acts only on an agent whose directory exists: if `~/.claude` or
 `~/.codex` does not exist, that row reads `skipped (no ~/.codex)` (or
 `~/.claude`) and nothing is created for it; if the path exists but is
 not a directory, the row reads `skipped (~/.codex is not a directory)`

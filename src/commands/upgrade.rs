@@ -138,11 +138,7 @@ pub fn run(cwd: &Path, args: UpgradeArgs) -> Result<()> {
     }
     if args.finish {
         let handoff = read_finish_handoff()?;
-        if let Err(e) = handoff.verify(cwd) {
-            write_last_upgrade(UpgradeReportState::Failed, &e.to_string());
-            return Err(e);
-        }
-        return finish_phase(cwd, &args);
+        return finish_phase(cwd, &args, &handoff);
     }
     if args.staged {
         let approved = std::env::var(executable::APPROVAL_ENV).map_err(|_| {
@@ -209,8 +205,9 @@ pub fn run(cwd: &Path, args: UpgradeArgs) -> Result<()> {
 fn read_finish_handoff() -> Result<executable::FinishHandoff> {
     let missing = || {
         MemhubError::InvalidInput(
-            "upgrade --finish lacks the internal fresh-build handoff; build current source with \
-             `cargo build --release --locked` and invoke the built executable directly"
+            "upgrade --finish lacks the internal fresh-build handoff; build current source into \
+             a separate scratch target directory and invoke that executable directly \
+             (see docs/reference/operations.md)"
                 .to_string(),
         )
     };
@@ -460,6 +457,7 @@ fn prepare(cwd: &Path) -> Result<executable::Preview> {
 
 fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview) -> Result<()> {
     let target = preview.target()?;
+    preview.guard_build(cwd)?;
     println!("==> {}", executable::BUILD_COMMAND);
     let build = executable::Scratch::build(cwd)?;
     let fresh = build.binary().canonicalize()?;
@@ -662,9 +660,14 @@ pub fn known_projects_or_warn(warnings: &mut Vec<String>) -> Vec<db::registry::K
     }
 }
 
-fn finish_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
+fn finish_phase(cwd: &Path, args: &UpgradeArgs, handoff: &executable::FinishHandoff) -> Result<()> {
     let head = db::latest_schema_version().to_string();
     let mut warnings: Vec<String> = Vec::new();
+
+    if let Err(e) = handoff.verify(cwd) {
+        write_last_upgrade(UpgradeReportState::Failed, &e.to_string());
+        return Err(e);
+    }
 
     // Self-heal first: drop registry rows whose repo DB is gone
     // (deleted repos, vanished throwaway clones) so the table reflects
@@ -735,8 +738,8 @@ fn finish_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
     // Best-effort audit-md nag (Wave 2 C7, issue #33): unlike the skill
     // resync/gc above, this needs no old-vs-new-binary IPC — it's a
     // read-only lint over `cwd`'s own CLAUDE.md/AGENTS.md with no schema
-    // dependency, so it runs directly here under the freshly installed
-    // binary (the same reasoning migrate + verify already run here).
+    // dependency, so it runs directly here under the private fresh build
+    // (the same reasoning migrate + verify already run here).
     let audit_nag = check_audit_md(cwd);
 
     // Once-per-machine, like the skill resync, but run here under the NEW

@@ -127,6 +127,14 @@ impl Fixture {
             use std::{env, fs, path::PathBuf};
             fn main() {
                 let args: Vec<_> = env::args_os().skip(1).collect();
+                if args.first().is_some_and(|arg| arg == "metadata") {
+                    assert_eq!(&args[1..], ["--no-deps", "--format-version", "1", "--locked", "--offline"]);
+                    let target = env::var_os("UPGRADE_TEST_TARGET_DIR").map(PathBuf::from)
+                        .unwrap_or_else(|| env::current_dir().unwrap().join("target"));
+                    // This disposable Windows path needs only backslash escaping.
+                    println!("{{\"target_directory\":\"{}\"}}", target.display().to_string().replace('\\', "\\\\"));
+                    return;
+                }
                 assert_eq!(args.len(), 6, "staging must not redirect the build cache");
                 assert_eq!(&args[..5], ["install", "--path", ".", "--locked", "--root"]);
                 let root = PathBuf::from(env::var_os("UPGRADE_TEST_ROOT").unwrap());
@@ -164,23 +172,30 @@ fn assert_refused(out: Output, message: &str) {
     );
 }
 
+fn copy_prior_build(path: &Path) {
+    fs::copy(BUILT, path).unwrap();
+    // PE images allow an overlay: different bytes, still runnable.
+    File::options()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b"prior portable build")
+        .unwrap();
+}
+
 #[test]
 fn portable_upgrade_checks_approval_replacement_and_real_migration() {
     let f = Fixture::new();
     f.prepare_db();
     f.stub_cargo();
-    fs::copy(BUILT, &f.portable).unwrap();
-    // PE images allow an overlay. The old copy remains runnable, but has
-    // observably different bytes from the new build.
-    File::options()
-        .append(true)
-        .open(&f.portable)
-        .unwrap()
-        .write_all(b"prior portable build")
-        .unwrap();
+    copy_prior_build(&f.portable);
     fs::copy(&f.portable, &f.cargo).unwrap();
     let old = fs::read(&f.portable).unwrap();
     let original_db = fs::read(&f.database).unwrap();
+    let stale_shim = f.scratch.path().join("memhub-upgrade-stale.exe");
+    let shim = File::create(&stale_shim).unwrap();
+    shim.set_modified(std::time::UNIX_EPOCH).unwrap();
+    drop(shim);
     let unchanged = || {
         assert!(
             fs::read(&f.portable).unwrap() == old,
@@ -191,6 +206,10 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
         assert!(
             fs::read(&f.database).unwrap() == original_db,
             "database bytes changed"
+        );
+        assert!(
+            stale_shim.exists(),
+            "stale shim was swept before verification"
         );
     };
 
@@ -283,6 +302,10 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
         f.migrated(),
         "real migrate phase did not replay the missing migration"
     );
+    assert!(
+        !stale_shim.exists(),
+        "verified upgrade did not sweep stale shim"
+    );
 }
 
 #[test]
@@ -290,13 +313,7 @@ fn approved_upgrade_does_not_create_cargo_copy_and_protects_active_target_from_g
     let f = Fixture::with_portable_dir("source/target");
     f.prepare_db();
     f.stub_cargo();
-    fs::copy(BUILT, &f.portable).unwrap();
-    File::options()
-        .append(true)
-        .open(&f.portable)
-        .unwrap()
-        .write_all(b"prior portable build")
-        .unwrap();
+    copy_prior_build(&f.portable);
     assert!(!f.cargo.exists());
     let command = || {
         let mut cmd = f.command(BUILT);
@@ -338,6 +355,42 @@ fn upgrade_refuses_when_cargo_run_puts_the_source_build_on_path() {
     );
     assert!(!f.home.join(".memhub/last_upgrade.json").exists());
     assert!(!f.migrated());
+}
+
+#[test]
+fn upgrade_refuses_cargo_build_output_and_hard_link_alias_before_install() {
+    for aliased in [false, true] {
+        let f = if aliased {
+            Fixture::new()
+        } else {
+            Fixture::with_portable_dir("source/target/release")
+        };
+        f.prepare_db();
+        f.stub_cargo();
+        copy_prior_build(&f.portable);
+        fs::copy(&f.portable, &f.cargo).unwrap();
+        let old = fs::read(&f.portable).unwrap();
+        let configured = f.scratch.path().join("configured-target");
+        if aliased {
+            let output_dir = configured.join("x86_64-pc-windows-msvc/release");
+            fs::create_dir_all(&output_dir).unwrap();
+            fs::hard_link(&f.portable, output_dir.join("memhub.exe")).unwrap();
+        }
+        let original_db = fs::read(&f.database).unwrap();
+        let mut command = f.upgrade(BUILT);
+        if aliased {
+            command.env("UPGRADE_TEST_TARGET_DIR", configured);
+        }
+        assert_refused(
+            command.arg("--yes").output().unwrap(),
+            "overlaps Cargo's release output",
+        );
+        assert!(!f.scratch.path().join("build-ran").exists());
+        assert!(fs::read(&f.portable).unwrap() == old);
+        assert!(fs::read(&f.cargo).unwrap() == old);
+        assert!(fs::read(&f.database).unwrap() == original_db);
+        assert!(!f.migrated());
+    }
 }
 
 #[test]
@@ -427,6 +480,70 @@ fn windows_shell_disagreement_and_unrecognized_native_candidate_block_upgrade() 
     );
     assert_eq!(fs::read(&f.portable).unwrap(), fs::read(other).unwrap());
     assert!(!f.scratch.path().join("build-ran").exists());
+}
+
+#[test]
+fn powershell_home_relative_path_disagreement_leaves_executables_and_db_unchanged() {
+    let f = Fixture::with_portable_dir("home/portable");
+    f.prepare_db();
+    f.stub_cargo();
+    copy_prior_build(&f.portable);
+    fs::copy(&f.portable, &f.cargo).unwrap();
+    let old = fs::read(&f.portable).unwrap();
+    let original_db = fs::read(&f.database).unwrap();
+    let command = || {
+        let mut cmd = f.upgrade(BUILT);
+        cmd.env(
+            "PATH",
+            std::env::join_paths([
+                Path::new(r"~\portable"),
+                f.cargo.parent().unwrap(),
+                f.scratch.path(),
+            ])
+            .unwrap(),
+        );
+        cmd
+    };
+    for flags in [&["--dry-run", "--json"][..], &[][..], &["--yes"][..]] {
+        assert_refused(
+            command().args(flags).output().unwrap(),
+            r"the home-relative PATH entry ~\portable",
+        );
+    }
+    assert!(!f.scratch.path().join("build-ran").exists());
+    assert!(fs::read(&f.portable).unwrap() == old);
+    assert!(fs::read(&f.cargo).unwrap() == old);
+    assert!(fs::read(&f.database).unwrap() == original_db);
+    assert!(!f.migrated());
+    let preview: Value = serde_json::from_str(&assert_ok(
+        f.upgrade(BUILT)
+            .env(
+                "PATH",
+                std::env::join_paths([f.portable.parent().unwrap(), Path::new(r"~\elsewhere")])
+                    .unwrap(),
+            )
+            .args(["--dry-run", "--json"])
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(preview["path_executable"], f.portable.to_str().unwrap());
+}
+
+#[test]
+fn upgrade_with_no_path_executable_does_not_install_cargo_copy() {
+    let f = Fixture::new();
+    f.prepare_db();
+    f.stub_cargo();
+    let original_db = fs::read(&f.database).unwrap();
+    assert_refused(
+        f.upgrade(BUILT).arg("--yes").output().unwrap(),
+        "no memhub on PATH",
+    );
+    assert!(!f.scratch.path().join("build-ran").exists());
+    assert!(!f.cargo.exists());
+    assert!(fs::read(&f.database).unwrap() == original_db);
+    assert!(!f.migrated());
 }
 
 #[test]

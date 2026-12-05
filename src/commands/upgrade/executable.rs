@@ -1,12 +1,14 @@
 //! Identify the PATH entry before building, and replace only the reviewed file.
 
+mod build_layout;
+
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::commands::sync::sha256_file;
-use crate::fs_identity::{FileIdentity, file_identity};
+use crate::fs_identity::{FileIdentity, file_identity, file_info_from_handle};
 use crate::{MemhubError, Result};
 
 use super::{bin_name, cargo_bin_path, now_stamp};
@@ -100,8 +102,9 @@ impl Preview {
                 .any(|p| cwd.join(p).canonicalize().is_ok_and(|p| p == deps))
             {
                 return Err(MemhubError::InvalidInput(format!(
-                    "Cargo added the running source build {} to PATH; use `cargo build --release --locked` \
-                     and invoke the built executable directly so upgrade sees your original PATH",
+                    "Cargo added the running source build {} to PATH; build into a separate \
+                     scratch target directory and invoke that executable directly so upgrade \
+                     sees your original PATH (see docs/reference/operations.md)",
                     target.path.display()
                 )));
             }
@@ -158,6 +161,27 @@ impl Preview {
             })
     }
 
+    pub(super) fn guard_build(&self, cwd: &Path) -> Result<()> {
+        let target = self.target()?;
+        let mut paths = vec![target.path.as_path(), target.resolved.as_path()];
+        let cargo_resolved;
+        if self.cargo_identity.is_some() {
+            cargo_resolved = self.cargo_bin.canonicalize()?;
+            paths.extend([self.cargo_bin.as_path(), cargo_resolved.as_path()]);
+        }
+        build_layout::check(build_layout::metadata_command(cwd), &paths)?;
+        self.require_unchanged(cwd)
+    }
+
+    fn require_unchanged(&self, cwd: &Path) -> Result<()> {
+        if &Self::discover(cwd)? != self {
+            return Err(MemhubError::InvalidInput(
+                "PATH or Cargo target changed since preview; retry the upgrade".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn install(&self, cwd: &Path, fresh: &Path) -> Result<()> {
         let target = self.target()?;
         let dir = Scratch::create(
@@ -169,11 +193,7 @@ impl Preview {
         verify_bytes(&staged, fresh)?;
         // Never unlink or move the old file aside. The single same-filesystem
         // rename either replaces it or leaves the old file at its usable path.
-        if &Self::discover(cwd)? != self {
-            return Err(MemhubError::InvalidInput(
-                "PATH or Cargo target changed since preview; retry the upgrade".to_string(),
-            ));
-        }
+        self.require_unchanged(cwd)?;
         fs::rename(&staged, &target.resolved).map_err(|e| {
             path_error(
                 "replace (close running hosts using this executable and retry)",
@@ -181,8 +201,9 @@ impl Preview {
                 e,
             )
         })?;
+        let identity = verify_bytes(&target.path, fresh)?;
         require_selection(cwd, &target.path, &target.resolved)?;
-        verify_bytes(&target.path, fresh)
+        require_verified_identity(&target.path, &identity)
     }
 }
 
@@ -227,7 +248,25 @@ fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)
         let ps_names: Vec<_> = std::iter::once("memhub.ps1".to_string())
             .chain(cmd_names.iter().cloned())
             .collect();
-        let powershell = first_match(&dirs, &ps_names)?;
+        // PowerShell expands tilde using Windows' profile folder, which
+        // can differ from the inherited home variables. Don't guess a
+        // later match if a home-relative directory could have won.
+        let home_entry = std::env::split_paths(&path).enumerate().find(|(_, dir)| {
+            let dir = dir.to_string_lossy();
+            let dir = dir.trim_start();
+            dir == "~" || dir.starts_with(r"~\")
+        });
+        let powershell = if let Some((i, dir)) = home_entry {
+            Some(first_match(&dirs[..i], &ps_names)?.ok_or_else(|| {
+                MemhubError::InvalidInput(format!(
+                    "cannot resolve Windows command selection: PowerShell can expand \
+                     the home-relative PATH entry {}; use an absolute directory and retry",
+                    dir.display()
+                ))
+            })?)
+        } else {
+            first_match(&dirs, &ps_names)?
+        };
         let bash = first_match(&dirs, &["memhub", bin_name()])?;
         if cmd == powershell && cmd == bash {
             Ok((cmd, None))
@@ -479,23 +518,36 @@ impl FinishHandoff {
     pub(super) fn verify(&self, cwd: &Path) -> Result<()> {
         require_selection(cwd, &self.path, &self.resolved)?;
         let built = std::env::current_exe()?;
-        if file_identity(&built)? == file_identity(&self.path)? {
-            return Err(MemhubError::InvalidInput(
-                "upgrade --finish must run from the private build, not the installed executable"
-                    .to_string(),
-            ));
-        }
+        let built_identity = file_identity(&built)?;
         if sha256_file(&built)? != self.sha256 {
             return Err(MemhubError::InvalidInput(
                 "upgrade --finish is not running the verified fresh build; not migrating instances"
                     .to_string(),
             ));
         }
-        verify_bytes(&self.path, &built)
+        let identity = verify_bytes(&self.path, &built)?;
+        if identity == built_identity {
+            return Err(MemhubError::InvalidInput(
+                "upgrade --finish must run from the private build, not the installed executable"
+                    .to_string(),
+            ));
+        }
+        require_selection(cwd, &self.path, &self.resolved)?;
+        require_verified_identity(&self.path, &identity)
     }
 }
 
-fn verify_bytes(active: &Path, fresh: &Path) -> Result<()> {
+fn require_verified_identity(path: &Path, verified: &FileIdentity) -> Result<()> {
+    if &file_identity(path).map_err(|e| path_error("reidentify", path, e))? != verified {
+        return Err(MemhubError::InvalidInput(
+            "PATH executable identity changed after byte verification; not migrating instances"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_bytes(active: &Path, fresh: &Path) -> Result<FileIdentity> {
     fn equal(mut a: File, mut b: File) -> io::Result<bool> {
         let mut a_bytes = [0; 64 * 1024];
         let mut b_bytes = [0; 64 * 1024];
@@ -510,13 +562,17 @@ fn verify_bytes(active: &Path, fresh: &Path) -> Result<()> {
         }
     }
     let open = |path: &Path| File::open(path).map_err(|e| path_error("verify", path, e));
-    if !equal(open(active)?, open(fresh)?)? {
+    let file = open(active)?;
+    let identity = file_info_from_handle(&file)
+        .map_err(|e| path_error("identify the verified executable at", active, e))?
+        .identity;
+    if !equal(file, open(fresh)?)? {
         return Err(MemhubError::InvalidInput(format!(
             "PATH executable {} does not match the fresh build; not migrating instances",
             active.display()
         )));
     }
-    Ok(())
+    Ok(identity)
 }
 
 #[cfg(test)]
@@ -524,14 +580,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upgrade_rejects_identity_change_after_matching_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        let fresh = dir.path().join("fresh");
+        fs::write(&installed, b"matching bytes").unwrap();
+        fs::copy(&installed, &fresh).unwrap();
+        let identity = verify_bytes(&installed, &fresh).unwrap();
+        require_verified_identity(&installed, &identity).unwrap();
+        fs::rename(&installed, dir.path().join("old")).unwrap();
+        fs::copy(&fresh, &installed).unwrap();
+        let err = require_verified_identity(&installed, &identity).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("identity changed after byte verification")
+        );
+    }
+
+    #[test]
     fn upgrade_staged_install_reuses_warm_offline_out_dir() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         fs::create_dir_all(source.join("src")).unwrap();
+        fs::create_dir(source.join(".cargo")).unwrap();
+        fs::write(
+            source.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = '../cache'\n",
+        )
+        .unwrap();
         fs::write(
             source.join("Cargo.toml"),
-            "[package]\nname = 'warm-upgrade-fixture'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\n",
-        ).unwrap();
+            "[package]\nname = 'memhub'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\n",
+        )
+        .unwrap();
         fs::write(
             source.join("src/main.rs"),
             r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/asset"))); }"#,
@@ -554,8 +635,9 @@ mod tests {
             cmd.current_dir(&source)
                 .env("CARGO_NET_OFFLINE", "true")
                 .env("CARGO_HOME", dir.path().join("cargo-home"))
-                .env("CARGO_TARGET_DIR", dir.path().join("cache"))
+                .env_remove("CARGO_TARGET_DIR")
                 .env_remove("CARGO_BUILD_TARGET")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
                 .env_remove("CARGO_BUILD_BUILD_DIR")
                 .env_remove("UPGRADE_WARM_CACHE_ONLY");
         };
@@ -571,16 +653,32 @@ mod tests {
         let mut cargo = Command::new("cargo");
         configure(&mut cargo);
         check(cargo.args(["build", "--release"]));
+        let artifact = dir.path().join("cache/release").join(bin_name());
+        let standalone = dir.path().join("standalone").join(bin_name());
+        fs::create_dir(standalone.parent().unwrap()).unwrap();
+        fs::copy(&artifact, &standalone).unwrap();
+        let mut metadata = build_layout::metadata_command(&source);
+        configure(&mut metadata);
+        build_layout::check(metadata, &[&standalone]).unwrap();
+        let alias = standalone.with_file_name("linked");
+        fs::hard_link(&artifact, &alias).unwrap();
+        for path in [&artifact, &alias] {
+            let mut metadata = build_layout::metadata_command(&source);
+            configure(&mut metadata);
+            assert!(
+                build_layout::check(metadata, &[path])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overlaps Cargo's release output")
+            );
+        }
 
         for name in ["stage-one", "stage-two"] {
             let install = dir.path().join(name);
             let mut cargo = build_command(&source, &install);
             configure(&mut cargo);
             check(cargo.env("UPGRADE_WARM_CACHE_ONLY", "1"));
-            let installed = install.join("bin").join(format!(
-                "warm-upgrade-fixture{}",
-                std::env::consts::EXE_SUFFIX
-            ));
+            let installed = install.join("bin").join(bin_name());
             assert_eq!(check(&mut Command::new(installed)), b"cached asset");
         }
     }

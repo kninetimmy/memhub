@@ -53,6 +53,9 @@ From the current source checkout, build first and invoke the result
 directly. An older installed `memhub upgrade` runs the old workflow;
 `cargo run` can put its own output on Windows PATH. The build can warm
 the source cache; the preview does not replace binaries or migrate databases.
+Use the normal build below only if its output cannot overwrite the PATH
+executable or Cargo destination, including through a link. Otherwise use
+the separate scratch target in `docs/reference/operations.md` (Machine-wide upgrade).
 
 ```bash
 cargo build --release --locked
@@ -77,7 +80,9 @@ about what will change.
 Before #491, upgrade installed into Cargo's bin, then offered to symlink
 a `~/.local/bin/memhub` shadow there (a Windows copy if symlinking failed).
 An already-linked path was left alone; declining printed `ln -sf` guidance
-but did not stop migration. Now the preview gates replacement and migration.
+but did not stop migration. Hooks ran from the installed binary.
+Now the preview gates replacement and migration, and hooks run from
+the private build.
 
 1. **Preview:** compare the PATH entry and Cargo destination by file
    identity. A different or missing Cargo copy requires confirmation
@@ -106,7 +111,7 @@ but did not stop migration. Now the preview gates replacement and migration.
 5. For each instance: open (auto-applies migrations) → compare schema
    → tiny FTS recall smoke → row in the table.
 6. **Session-start hook:** `memhub upgrade` installs the session-start
-   hook for Claude Code and Codex (in that same freshly installed pass):
+   hook for Claude Code and Codex (in that same private-build pass):
    a user-scope SessionStart entry running `memhub hook session-start`,
    into `~/.claude/settings.json` and `~/.codex/hooks.json` (only for an
    agent whose dir exists; never duplicated; a deleted entry stays out).
