@@ -31,8 +31,9 @@
 //!   `target/<profile>/examples/` hash-suffixed byproducts are always
 //!   swept, no opt-in required.
 //! * **U3** — abandoned upgrade-staging shims (`memhub-upgrade-*.exe`)
-//!   older than an hour are swept from the OS temp dir on every run,
-//!   not just at the start of the next `memhub upgrade`.
+//!   older than an hour are still swept from the OS temp dir on every
+//!   GC run. Upgrade's own sweep used to run at startup; now it runs
+//!   only after verifying that the PATH executable was replaced.
 //! * **U5(a)** (decision Q12) — superseded `incremental/memhub-*`
 //!   session dirs are pruned only when `[gc]
 //!   prune_superseded_incremental` is set. Off by default: reversing a
@@ -614,14 +615,14 @@ fn prune_incremental(profile: &str, incremental: &Path, dry_run: bool, out: &mut
 
 /// U3: sweep abandoned upgrade-staging shims (`memhub-upgrade-*.exe`)
 /// older than an hour from `temp_dir` — the ~272 MB inter-upgrade shim
-/// leak the July review measured (previously swept only as a side
-/// effect of the *next* `memhub upgrade` run, via
-/// `upgrade::sweep_stale_staging`). Kept as an independent copy here
-/// rather than a shared call into `upgrade.rs`, which is owned by the
-/// sibling Wave 5 issue (#89) and out of scope for this change; this
-/// copy also threads through `dry_run` (report, don't delete), which
-/// the upgrade-time original — a fire-and-forget pre-flight sweep, not
-/// a user-facing report — has no need for. `temp_dir` is an explicit
+/// leak the July review measured. Before U3, only the *next*
+/// `memhub upgrade` swept these shims at startup, via
+/// `upgrade::sweep_stale_staging`. GC now has its own sweep with
+/// `dry_run` support (report, don't delete). Since #491, upgrade's
+/// separate best-effort sweep runs only after verifying the replacement
+/// and protects both the active and Cargo executables.
+/// Upgrade skips its optional GC call if GC could reclaim either one;
+/// standalone GC still behaves as before. `temp_dir` is an explicit
 /// parameter (rather than reading `std::env::temp_dir()` internally)
 /// so tests exercise this against a fixture directory instead of the
 /// real, process-global OS temp dir.

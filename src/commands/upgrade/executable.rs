@@ -245,7 +245,7 @@ fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)
         };
         let extensions = match std::env::var("PATHEXT") {
             Ok(extensions) => extensions,
-            Err(std::env::VarError::NotPresent) => ".COM;.EXE;.BAT;.CMD".to_string(),
+            Err(std::env::VarError::NotPresent) => String::new(),
             Err(e) => {
                 return Err(MemhubError::InvalidInput(format!(
                     "cannot inspect PATHEXT: {e}"
@@ -260,6 +260,14 @@ fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)
                 )));
             }
             cmd_names.push(format!("memhub{}", ext.to_ascii_lowercase()));
+        }
+        // With no extensions, cmd's fallback does not describe PowerShell's
+        // named search: it can still select a .ps1 later on PATH.
+        if cmd_names.is_empty() {
+            return Err(MemhubError::InvalidInput(
+                "cannot resolve Windows command selection: set PATHEXT to an explicit extension +                 list (for example .COM;.EXE;.BAT;.CMD) and retry"
+                    .to_string(),
+            ));
         }
         let cmd = if std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none() {
             first_match(&[cwd], &cmd_names)?

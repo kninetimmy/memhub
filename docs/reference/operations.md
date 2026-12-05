@@ -1839,6 +1839,11 @@ a signature or a guarantee that every compiled shim can be detected.
 On Windows, if the cmd (PATHEXT), PowerShell (which can see `.ps1`),
 and Git Bash (which can see an extensionless launcher) searches disagree,
 upgrade shows the possible paths and refuses even with `--yes`.
+The earlier Windows resolver substituted cmd's fallback when PATHEXT was
+unset, but PowerShell can still select a later `.ps1` instead of the
+earlier executable. Upgrade now refuses automatic selection when PATHEXT
+is unset or has no extensions, even with `--yes`. Set an explicit
+extension list in the invoking environment and retry the preview.
 Upgrade cannot assume that every shell interprets a relative, drive-relative,
 home-relative (`~\`), empty, quoted, or whitespace-padded PATH entry alike.
 It stops at such an entry unless each search already found its first
@@ -1885,11 +1890,17 @@ Close hosts holding a lock if replacement fails; upgrade no longer moves
 locked images aside. The Windows sweeps of legacy `.old-*` install leftovers
 and stale temporary staging shims used to run in preflight. Both are still
 best-effort, but now run only after verified replacement, so a refusal
-does not remove either.
+does not remove either. The old sweeps could reclaim a backing file that
+matched their cleanup rules, including the target of a distinct Cargo
+symlink. Now both sweeps preserve the active executable, the Cargo
+destination, and any candidate whose file identity cannot be confirmed as
+distinct from both. Unreferenced leftovers remain eligible for removal.
 
 After byte verification, installed-skill resync (decision 97; below) and GC
-still run best-effort. Both the real and human dry-run reports skip GC if
-its sweep could remove the active executable. Upgrade launches the
+still run best-effort. Previously, the upgrade GC guard only checked the
+active executable. Now both the real and human dry-run reports skip
+upgrade's optional GC when it could reclaim either installation or cannot
+verify its identity. Standalone GC is unchanged. Upgrade launches the
 private Cargo artifact, not the installed name, and sends the checked
 PATH selection and build digest through a private pipe. Every
 `--finish` pass verifies the build and the installed bytes, then rechecks

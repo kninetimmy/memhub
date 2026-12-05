@@ -17,7 +17,7 @@
 //! It atomically replaces only the approved native executable, preserving
 //! symlinks by updating their target. A locked file is not renamed aside.
 //! The stale shim and legacy `.old-*` sweeps now run after verified
-//! replacement instead of during preflight.
+//! replacement instead of during preflight and preserve both installations.
 //! The finish process runs from the private Cargo artifact and checks the
 //! selected executable against it before starting any database work.
 //!
@@ -31,7 +31,7 @@ mod cargo_home;
 mod executable;
 mod prune_report;
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -43,6 +43,7 @@ use crate::commands::index;
 use crate::commands::install_manifest::{self, InstallManifest};
 use crate::config::{ProjectConfig, RetrievalMode};
 use crate::db;
+use crate::fs_identity::file_identity;
 use crate::retrieval::util::sha256_hex;
 use crate::retrieval::{self, RecallOptions};
 use crate::{MemhubError, Result};
@@ -376,7 +377,7 @@ fn staged_relaunch_command(shim: &Path, cwd: &Path, args: &UpgradeArgs) -> Comma
 /// hour from the temp dir. Hour guard avoids racing a concurrent
 /// upgrade; the live shim of the current staged run stays locked and is
 /// simply skipped (best-effort, never fatal).
-fn sweep_stale_staging(active: &Path) {
+fn sweep_stale_staging(active: &Path, cargo_bin: &Path) {
     let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };
@@ -392,10 +393,30 @@ fn sweep_stale_staging(active: &Path) {
             .and_then(|m| m.modified())
             .map(|m| m < cutoff)
             .unwrap_or(false);
-        if old && entry.path().canonicalize().is_ok_and(|path| path != active) {
-            let _ = std::fs::remove_file(entry.path());
+        let path = entry.path();
+        if old && can_sweep_upgrade_file(&path, active, cargo_bin) {
+            let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn existing_cleanup_entry(path: &Path) -> io::Result<Option<&Path>> {
+    // A dangling link is an entry whose identity we cannot verify, not absence.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(Some(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn can_sweep_upgrade_file(candidate: &Path, active: &Path, cargo_bin: &Path) -> bool {
+    let (Ok(candidate), Ok(active)) = (file_identity(candidate), file_identity(active)) else {
+        return false;
+    };
+    active != candidate
+        && existing_cleanup_entry(cargo_bin).is_ok_and(|cargo| {
+            cargo.is_none_or(|path| file_identity(path).is_ok_and(|id| id != candidate))
+        })
 }
 
 /// Compact monotonic-ish stamp for unique shim names within a process.
@@ -414,7 +435,8 @@ fn is_old_exe_name(name: &str) -> bool {
     name.starts_with(&format!("{}.old-", bin_name()))
 }
 
-/// Reclaim legacy `.old-*` files; report anything we could not remove.
+/// Reclaim legacy `.old-*` files only if neither installation uses them;
+/// report removal failures, not protected entries.
 fn sweep_stale_old_exes(cargo_bin: &Path, active: &Path) -> Vec<PathBuf> {
     let Some(dir) = cargo_bin.parent() else {
         return Vec::new();
@@ -429,10 +451,8 @@ fn sweep_stale_old_exes(cargo_bin: &Path, active: &Path) -> Vec<PathBuf> {
             continue;
         }
         let path = entry.path();
-        if path.canonicalize().is_ok_and(|path| path == active) {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_err() {
+        if can_sweep_upgrade_file(&path, active, cargo_bin) && std::fs::remove_file(&path).is_err()
+        {
             leftover.push(path);
         }
     }
@@ -459,7 +479,7 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Previ
     preview.install(cwd, &fresh)?;
     println!("==> verified PATH executable: {}", target.path.display());
     let old_exe_leftovers = if cfg!(windows) {
-        sweep_stale_staging(&target.resolved);
+        sweep_stale_staging(&target.resolved, &preview.cargo_bin);
         sweep_stale_old_exes(&preview.cargo_bin, &target.resolved)
     } else {
         Vec::new()
@@ -540,16 +560,40 @@ fn gc_skip_reason(
     let Ok(target) = preview.target() else {
         return Some("upgrade blocked");
     };
-    if cwd
-        .join("target")
-        .canonicalize()
-        .is_ok_and(|dir| target.resolved.starts_with(dir))
-        || target
-            .resolved
-            .file_name()
+    let in_gc_location = |path: &Path| {
+        path.file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with("memhub-upgrade-"))
-    {
+            || [
+                "target",
+                ".memhub/backups/rendered",
+                ".memhub/backups/markdown",
+            ]
+            .into_iter()
+            .any(|dir| {
+                let dir = cwd.join(dir);
+                path.starts_with(&dir) || dir.canonicalize().is_ok_and(|dir| path.starts_with(dir))
+            })
+    };
+    if in_gc_location(&target.path) || in_gc_location(&target.resolved) {
         return Some("the active executable is in a GC location");
+    }
+    if file_identity(&target.resolved).is_err() {
+        return Some("cannot verify the active executable for cleanup");
+    }
+    match existing_cleanup_entry(&preview.cargo_bin) {
+        Ok(None) => {}
+        Ok(Some(path)) => {
+            let Ok(resolved) = path
+                .canonicalize()
+                .and_then(|resolved| file_identity(&resolved).map(|_| resolved))
+            else {
+                return Some("cannot verify the Cargo destination for cleanup");
+            };
+            if in_gc_location(path) || in_gc_location(&resolved) {
+                return Some("the Cargo destination is in a GC location");
+            }
+        }
+        Err(_) => return Some("cannot verify the Cargo destination for cleanup"),
     }
     None
 }

@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Seek, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{OpenOptionsExt, symlink_file};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -337,6 +337,87 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
         "verified upgrade did not sweep stale shim"
     );
     assert!(!stale_old.exists(), "verified upgrade did not sweep .old-*");
+}
+
+#[test]
+fn upgrade_preserves_distinct_cargo_alias_in_cleanup_locations() {
+    for location in ["old-exe", "staging", "rendered-backup"] {
+        let f = Fixture::new();
+        f.prepare_db();
+        copy_prior_build(&f.portable);
+        let cargo_target = match location {
+            "old-exe" => f.cargo.with_extension("exe.old-cargo"),
+            "staging" => f.scratch.path().join("memhub-upgrade-cargo.exe"),
+            _ => {
+                let dir = f.source.join(".memhub/backups/rendered");
+                fs::create_dir_all(&dir).unwrap();
+                for n in 0..20 {
+                    fs::write(dir.join(format!("backup-{n}.md")), b"fixture").unwrap();
+                }
+                let cfg_path = f.database.with_file_name("config.toml");
+                let mut cfg: toml::Value = fs::read_to_string(&cfg_path).unwrap().parse().unwrap();
+                cfg["gc"]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert("delete_stale_backups".into(), toml::Value::Boolean(true));
+                fs::write(cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+                dir.join("cargo-backup.exe")
+            }
+        };
+        fs::copy(&f.portable, &cargo_target).unwrap();
+        if let Err(e) = symlink_file(&cargo_target, &f.cargo) {
+            // Some Windows runners lack the privilege to create file symlinks.
+            if e.raw_os_error() == Some(1314) {
+                eprintln!("skipping Cargo symlink case: {e}");
+                return;
+            }
+            panic!("could not create Cargo symlink: {e}");
+        }
+        f.stub_cargo();
+        let cargo_bytes = fs::read(&cargo_target).unwrap();
+        let stale_old = f.cargo.with_extension("exe.old-stale");
+        fs::write(&stale_old, b"unreferenced leftover").unwrap();
+        let unresolved = f.cargo.with_extension("exe.old-unresolved");
+        symlink_file(f.cargo.with_extension("exe.missing"), &unresolved).unwrap();
+        let stale_shim = f.scratch.path().join("memhub-upgrade-stale.exe");
+        File::create(&stale_shim)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&cargo_target)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_ok(f.command(&f.cargo).arg("--version").output().unwrap());
+
+        // Allow ordinary GC as well as the two upgrade-specific sweeps.
+        let upgrade = || {
+            let mut cmd = f.command(BUILT);
+            cmd.args(["upgrade", "--no-hooks", "--no-skills", "--no-prune-scan"]);
+            cmd
+        };
+        let preview = assert_ok(upgrade().arg("--dry-run").output().unwrap());
+        let out = assert_ok(upgrade().arg("--yes").output().unwrap());
+        if location != "old-exe" {
+            let skip = "skipped (the Cargo destination is in a GC location)";
+            assert!(preview.contains(skip), "{preview}");
+            assert!(out.contains(skip), "{out}");
+        }
+        assert!(fs::symlink_metadata(&f.cargo).unwrap().is_symlink());
+        assert_eq!(
+            f.cargo.canonicalize().unwrap(),
+            cargo_target.canonicalize().unwrap()
+        );
+        assert!(fs::read(&f.cargo).unwrap() == cargo_bytes);
+        assert_ok(f.command(&f.cargo).arg("--version").output().unwrap());
+        assert!(fs::read(&f.portable).unwrap() == fs::read(BUILT).unwrap());
+        assert!(f.migrated());
+        assert!(!stale_old.exists());
+        assert!(!stale_shim.exists());
+        assert!(fs::symlink_metadata(&unresolved).unwrap().is_symlink());
+    }
 }
 
 #[test]
@@ -875,6 +956,47 @@ fn upgrade_with_no_path_executable_does_not_install_cargo_copy() {
     );
     assert!(!f.scratch.path().join("build-ran").exists());
     assert!(!f.cargo.exists());
+    assert!(fs::read(&f.database).unwrap() == original_db);
+    assert!(!f.migrated());
+}
+
+#[test]
+fn upgrade_refuses_missing_or_empty_pathext_even_with_approval() {
+    let f = Fixture::new();
+    f.prepare_db();
+    f.stub_cargo();
+    copy_prior_build(&f.cargo);
+    let launcher = f.scratch.path().join("memhub.ps1");
+    let script = b"throw 'This launcher must not be invoked'\r\n";
+    fs::write(&launcher, script).unwrap();
+    let path = std::env::join_paths([f.cargo.parent().unwrap(), f.scratch.path()]).unwrap();
+    let original_db = fs::read(&f.database).unwrap();
+    let original_cargo = fs::read(&f.cargo).unwrap();
+    let upgrade = || {
+        let mut cmd = f.upgrade(BUILT);
+        cmd.env("PATH", &path);
+        cmd
+    };
+    let preview = assert_ok(upgrade().args(["--dry-run", "--json"]).output().unwrap());
+    let preview: Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(preview["path_executable"], f.cargo.to_str().unwrap());
+    assert_eq!(preview["needs_path_approval"], false);
+
+    for pathext in [None, Some(""), Some(";;")] {
+        for flags in [&["--dry-run", "--json"][..], &[], &["--yes"]] {
+            let mut cmd = upgrade();
+            match pathext {
+                Some(ext) => cmd.env("PATHEXT", ext),
+                None => cmd.env_remove("PATHEXT"),
+            };
+            assert_refused(cmd.args(flags).output().unwrap(), "set PATHEXT");
+        }
+    }
+    for marker in ["metadata-ran", "build-ran"] {
+        assert!(!f.scratch.path().join(marker).exists());
+    }
+    assert!(fs::read(&f.cargo).unwrap() == original_cargo);
+    assert_eq!(fs::read(launcher).unwrap(), script);
     assert!(fs::read(&f.database).unwrap() == original_db);
     assert!(!f.migrated());
 }
