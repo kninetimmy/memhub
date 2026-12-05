@@ -27,6 +27,7 @@
 //! Before #491, `--staged` skipped self-relaunch without a parent preview;
 //! now the staged child requires and rechecks that approved preview.
 
+mod cargo_home;
 mod executable;
 mod prune_report;
 
@@ -446,15 +447,6 @@ fn prepare(cwd: &Path) -> Result<executable::Preview> {
     ensure_source_repo(cwd)?;
     let preview = executable::Preview::discover(cwd)?;
     preview.reject_cargo_run(cwd)?;
-    // Keep refusing user-configured install roots: this comparison reports
-    // the default Cargo destination, not the destination of an overridden install.
-    if let Some(reason) = install_root_override(cwd) {
-        return Err(MemhubError::InvalidInput(format!(
-            "Cargo's install destination is overridden ({reason}); cannot preview the \
-             default destination {} as Cargo's install path. Unset the override and retry.",
-            preview.cargo_bin.display()
-        )));
-    }
     Ok(preview)
 }
 
@@ -1241,7 +1233,7 @@ fn confirm(prompt: &str, yes: bool) -> bool {
 // ---------------------------------------------------------------------
 
 fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview) -> Result<()> {
-    // Keep preview read-only: only a real run asks Cargo about its output layout.
+    // Only a real run asks Cargo about its output layout.
     let build_if_clear = preview
         .target()
         .is_ok()
@@ -2557,18 +2549,11 @@ fn bin_name() -> &'static str {
     }
 }
 
-fn cargo_bin_path() -> Result<PathBuf> {
-    if let Some(h) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(h).join("bin").join(bin_name()));
-    }
-    Ok(db::home_dir()?.join(".cargo").join("bin").join(bin_name()))
-}
-
 /// Parse a cargo config file's `[install] root = "..."` (the only key
 /// this reads), tolerating any other shape (missing table, missing key,
 /// non-string value, invalid TOML) as "not set" rather than an error —
-/// this is best-effort detection layered on top of `cargo_bin_path`'s
-/// assumption, not a config parser memhub owns or must fully validate.
+/// this is best-effort detection layered on top of the default Cargo
+/// destination, not a config parser memhub owns or must fully validate.
 fn parse_install_root_toml(text: &str) -> Option<String> {
     let value: toml::Value = toml::from_str(text).ok()?;
     value
@@ -2578,9 +2563,8 @@ fn parse_install_root_toml(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `install.root`, if set, from whichever of cargo's two config file
-/// names (`config.toml` takes precedence over the legacy `config`, same
-/// as cargo itself) exists directly inside `config_dir`.
+/// Look for a configured `install.root` in either Cargo config filename
+/// directly inside `config_dir`. This guard is not a Cargo config merge.
 fn read_install_root_from_config_dir(config_dir: &Path) -> Option<String> {
     for name in ["config.toml", "config"] {
         if let Ok(text) = std::fs::read_to_string(config_dir.join(name))
@@ -2618,18 +2602,11 @@ fn find_install_root_override(cwd: &Path, cargo_home: &Path) -> Option<(String, 
 
 /// Preserve the refusal to preview an assumed Cargo destination when an
 /// override redirects ordinary Cargo installs elsewhere.
-fn install_root_override(cwd: &Path) -> Option<String> {
+fn install_root_override(cwd: &Path, cargo_home: &Path) -> Option<String> {
     if let Some(v) = std::env::var_os("CARGO_INSTALL_ROOT").filter(|s| !s.is_empty()) {
         return Some(format!("CARGO_INSTALL_ROOT={}", PathBuf::from(v).display()));
     }
-    let cargo_home = match std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-        Some(h) => PathBuf::from(h),
-        None => match db::home_dir() {
-            Ok(h) => h.join(".cargo"),
-            Err(_) => return None,
-        },
-    };
-    find_install_root_override(cwd, &cargo_home)
+    find_install_root_override(cwd, cargo_home)
         .map(|(root, source)| format!("install.root={root} (from {source})"))
 }
 

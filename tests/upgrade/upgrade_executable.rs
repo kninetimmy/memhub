@@ -1,6 +1,7 @@
 //! Run the real CLI and migrations on disposable Windows paths. Only the
 //! cargo build is substituted, so there is no network or second Memhub build.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -183,6 +184,25 @@ fn copy_prior_build(path: &Path) {
         .unwrap()
         .write_all(b"prior portable build")
         .unwrap();
+}
+
+fn powershell_first_memhub(f: &Fixture, path: &str) -> PathBuf {
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    PathBuf::from(assert_ok(
+        f.command(powershell)
+            .env("PATH", path)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+                 $command = Get-Command memhub -CommandType Application -ErrorAction Stop | \
+                 Select-Object -First 1; [Console]::Write($command.Source)",
+            ])
+            .output()
+            .unwrap(),
+    ))
 }
 
 #[test]
@@ -564,22 +584,7 @@ fn literal_quotes_in_windows_path_cannot_hide_a_portable_executable() {
     );
     // PowerShell skips the quoted Cargo directory. Observe its selection
     // without executing either PATH candidate.
-    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let selected = assert_ok(
-        f.command(powershell)
-            .env("PATH", &path)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-                 [Console]::Write((Get-Command memhub -CommandType Application -ErrorAction Stop).Source)",
-            ])
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(Path::new(&selected), f.portable);
+    assert_eq!(powershell_first_memhub(&f, &path), f.portable);
     for flags in [&["--dry-run", "--json"][..], &[][..], &["--yes"][..]] {
         assert_refused(
             f.upgrade(BUILT)
@@ -587,7 +592,7 @@ fn literal_quotes_in_windows_path_cannot_hide_a_portable_executable() {
                 .args(flags)
                 .output()
                 .unwrap(),
-            "PATH contains literal quotes",
+            "ambiguous PATH entry",
         );
     }
 
@@ -634,7 +639,7 @@ fn powershell_home_relative_path_disagreement_leaves_executables_and_db_unchange
     for flags in [&["--dry-run", "--json"][..], &[][..], &["--yes"][..]] {
         assert_refused(
             command().args(flags).output().unwrap(),
-            r"the home-relative PATH entry ~\portable",
+            "ambiguous PATH entry",
         );
     }
     assert!(!f.scratch.path().join("build-ran").exists());
@@ -655,6 +660,207 @@ fn powershell_home_relative_path_disagreement_leaves_executables_and_db_unchange
     ))
     .unwrap();
     assert_eq!(preview["path_executable"], f.portable.to_str().unwrap());
+}
+
+#[test]
+fn windows_upgrade_stops_before_a_path_entry_shells_can_interpret_differently() {
+    let f = Fixture::with_portable_dir("source/portable");
+    f.prepare_db();
+    f.stub_cargo();
+    copy_prior_build(&f.portable);
+    fs::copy(BUILT, &f.cargo).unwrap();
+    let files = [&f.portable, &f.cargo, &f.database];
+    let before = files.map(|path| fs::read(path).unwrap());
+    let cargo_dir = f.cargo.parent().unwrap().to_str().unwrap();
+    assert_eq!(powershell_first_memhub(&f, cargo_dir), f.cargo);
+
+    for entry in [" portable", "\tportable"] {
+        let path = format!("{entry};{cargo_dir}");
+        let found = powershell_first_memhub(&f, &path);
+        assert_eq!(
+            f.source.join(found).canonicalize().unwrap(),
+            f.portable.canonicalize().unwrap()
+        );
+        for flags in [&["--dry-run", "--json"][..], &[][..], &["--yes"][..]] {
+            assert_refused(
+                f.upgrade(BUILT)
+                    .env("PATH", &path)
+                    .args(flags)
+                    .output()
+                    .unwrap(),
+                "ambiguous PATH entry",
+            );
+        }
+    }
+
+    for entry in [
+        "portable",
+        r"\portable",
+        "C:portable",
+        &format!("{cargo_dir} "),
+        "",
+    ] {
+        assert_refused(
+            f.upgrade(BUILT)
+                .env("PATH", format!("{entry};{cargo_dir}"))
+                .arg("--dry-run")
+                .output()
+                .unwrap(),
+            "ambiguous PATH entry",
+        );
+    }
+
+    let path = format!("{cargo_dir}; portable;\tportable;\"{cargo_dir}\";~\\portable");
+    let preview: Value = serde_json::from_str(&assert_ok(
+        f.upgrade(BUILT)
+            .env("PATH", path)
+            .args(["--dry-run", "--json"])
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(preview["path_executable"], f.cargo.to_str().unwrap());
+    assert_eq!(preview["needs_path_approval"], false);
+    assert!(!f.scratch.path().join("metadata-ran").exists());
+    assert!(!f.scratch.path().join("build-ran").exists());
+    for (path, before) in files.into_iter().zip(before) {
+        assert!(
+            fs::read(path).unwrap() == before,
+            "changed: {}",
+            path.display()
+        );
+    }
+    assert!(!f.migrated());
+}
+
+#[test]
+fn windows_upgrade_uses_cargos_home_for_both_destination_and_global_config() {
+    let f = Fixture::new();
+    f.prepare_db();
+    f.stub_cargo();
+    let profile = f.scratch.path().join("profile");
+    let profile_cargo = profile.join(".cargo");
+    let profile_bin = profile_cargo.join("bin");
+    fs::create_dir_all(&profile_bin).unwrap();
+    let profile_exe = profile_bin.join("memhub.exe");
+    copy_prior_build(&profile_exe);
+    fs::copy(BUILT, &f.cargo).unwrap();
+    let files = [&profile_exe, &f.cargo, &f.database];
+    let before = files.map(|path| fs::read(path).unwrap());
+    let path = std::env::join_paths([
+        f.cargo.parent().unwrap(),
+        profile_bin.as_path(),
+        f.scratch.path(),
+    ])
+    .unwrap();
+    let configured = |cmd: &mut Command| {
+        cmd.env("USERPROFILE", &profile)
+            .env_remove("CARGO_HOME")
+            .env("PATH", &path);
+    };
+    let probe = |root: &Path, name: &str| {
+        fs::write(
+            root.join(".crates.toml"),
+            format!("[v1]\n'{name} 0.1.0 (path+file:///unused)' = ['memhub.exe']\n"),
+        )
+        .unwrap();
+    };
+    probe(&profile_cargo, "profile-probe");
+    probe(f.cargo.parent().unwrap().parent().unwrap(), "home-probe");
+    let cargo_list = |cargo_home: Option<&OsStr>| {
+        let mut cmd = f.command(env!("CARGO"));
+        configured(&mut cmd);
+        if let Some(cargo_home) = cargo_home {
+            cmd.env("CARGO_HOME", cargo_home);
+        }
+        assert_ok(
+            cmd.args(["install", "--list", "--offline"])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert!(cargo_list(None).contains("profile-probe"));
+
+    let preview = |cargo_home: Option<&OsStr>| {
+        let mut cmd = f.upgrade(BUILT);
+        configured(&mut cmd);
+        if let Some(cargo_home) = cargo_home {
+            cmd.env("CARGO_HOME", cargo_home);
+        }
+        serde_json::from_str::<Value>(&assert_ok(
+            cmd.args(["--dry-run", "--json"]).output().unwrap(),
+        ))
+        .unwrap()
+    };
+    for cargo_home in [None, Some(OsStr::new(""))] {
+        let report = preview(cargo_home);
+        assert_eq!(report["cargo_destination"], profile_exe.to_str().unwrap());
+        assert_eq!(report["path_executable"], f.cargo.to_str().unwrap());
+        assert_eq!(report["needs_path_approval"], true);
+    }
+
+    // An actual refusal must not even add the registry to an older store.
+    let global = f.home.join(".memhub").join("global.sqlite");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    Connection::open(&global)
+        .unwrap()
+        .execute_batch("CREATE TABLE old_store(value TEXT);")
+        .unwrap();
+    let global_before = fs::read(&global).unwrap();
+    let mut cmd = f.upgrade(BUILT);
+    configured(&mut cmd);
+    assert_refused(cmd.output().unwrap(), "replacement not approved");
+    assert_eq!(fs::read(&global).unwrap(), global_before);
+
+    // The same profile's global config must also be consulted. An explicit
+    // relative CARGO_HOME redirects both checks, not Memhub database paths.
+    let override_root = f.scratch.path().join("install-override");
+    fs::create_dir(&override_root).unwrap();
+    probe(&override_root, "override-probe");
+    let config = format!("[install]\nroot = '{}'\n", override_root.display());
+    fs::write(profile_cargo.join("config.toml"), &config).unwrap();
+    assert!(cargo_list(None).contains("override-probe"));
+    for flags in [&["--dry-run", "--json"][..], &["--yes"][..]] {
+        let mut cmd = f.upgrade(BUILT);
+        configured(&mut cmd);
+        assert_refused(
+            cmd.args(flags).output().unwrap(),
+            "install destination is overridden",
+        );
+    }
+    assert_eq!(fs::read(&global).unwrap(), global_before);
+
+    let explicit = OsStr::new(r"..\home\.cargo");
+    assert!(cargo_list(Some(explicit)).contains("home-probe"));
+    let report = preview(Some(explicit));
+    let destination = Path::new(report["cargo_destination"].as_str().unwrap());
+    assert_eq!(
+        destination.canonicalize().unwrap(),
+        f.cargo.canonicalize().unwrap()
+    );
+    assert_eq!(report["needs_path_approval"], false);
+
+    fs::write(f.home.join(".cargo/config.toml"), config).unwrap();
+    assert!(cargo_list(Some(explicit)).contains("override-probe"));
+    let mut cmd = f.upgrade(BUILT);
+    configured(&mut cmd);
+    assert_refused(
+        cmd.env("CARGO_HOME", explicit)
+            .arg("--dry-run")
+            .output()
+            .unwrap(),
+        "install destination is overridden",
+    );
+    assert!(!f.scratch.path().join("metadata-ran").exists());
+    assert!(!f.scratch.path().join("build-ran").exists());
+    for (path, before) in files.into_iter().zip(before) {
+        assert!(
+            fs::read(path).unwrap() == before,
+            "changed: {}",
+            path.display()
+        );
+    }
+    assert!(!f.migrated());
 }
 
 #[test]

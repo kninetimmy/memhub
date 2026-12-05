@@ -1811,19 +1811,26 @@ source repo**; it errors elsewhere.
 Before #491, `cargo install --path . --force --locked` installed into Cargo's
 real bin first. A one-time PATH-shadow fix offered to turn a copied
 `~/.local/bin/memhub` into a symlink to Cargo's bin (falling back to
-a copy on Windows); an already-linked entry was a no-op. A decline
-printed `ln -sf`, and a failed fix was only a warning; the Cargo copy
-ran migrations either way. Before each Windows build the existing install
-destination was renamed aside, with a restore attempt on failure. Staged
+a copy on Windows). A link already pointing to Cargo was a no-op, but
+upgrade offered to repoint an existing `~/.local/bin/memhub` symlink to
+Cargo if it pointed to another copy. Now upgrade leaves that link
+intact and, with approval, updates only the executable it points to.
+Declining the old fix printed `ln -sf`, and a failed fix was only a
+warning; the Cargo copy ran migrations either way. Before each Windows
+build the existing install destination was renamed aside, with a
+restore attempt on failure. Staged
 Windows runs tried Cargo up to three times with backoff; other runs tried once.
 Without a PATH match, upgrade still installed into Cargo's bin. It now
 refuses rather than creating an executable that PATH did not select.
 
 Now the preview shows the first `memhub` found on PATH and Cargo's
 destination, compared by filesystem identity (including hard links).
-`--dry-run` previews without writes. When the paths name different files,
-or Cargo's copy is absent, the user must confirm replacing the PATH
-executable or supply `--yes`; refusal happens before building or migrating.
+`--dry-run` does not build, replace executables, or run migrations.
+Existing registry discovery opens the global SQLite store and can create
+a missing `known_projects` table in an older store. When the paths name
+different files, or Cargo's copy is absent, the user must confirm
+replacing the PATH executable or supply `--yes`. A real upgrade refused
+for lack of approval stops before building or opening databases.
 This rule applies to **every** PATH/Cargo mismatch, not just
 `~/.local/bin/memhub`. Only a recognized native Memhub file can be replaced.
 The native format check rules out scripts; the embedded Memhub CLI
@@ -1831,17 +1838,21 @@ description is an additional check for an unrelated native program, not
 a signature or a guarantee that every compiled shim can be detected.
 On Windows, if the cmd (PATHEXT), PowerShell (which can see `.ps1`),
 and Git Bash (which can see an extensionless launcher) searches disagree,
-upgrade shows the possible paths and refuses even with `--yes`. A
-home-relative `~\` PATH entry before the first PowerShell match also
-blocks preview and upgrade: PowerShell can expand it to its profile
-folder, which may differ from the inherited home variables. Replace
-that entry with an absolute directory. Windows PATH entries containing
-literal double quotes block preview and upgrade too: PowerShell can skip
-a quoted entry that another lookup would search. Remove the quotes;
-ordinary unquoted directories with spaces are supported. Shell aliases,
+upgrade shows the possible paths and refuses even with `--yes`.
+Upgrade cannot assume that every shell interprets a relative, drive-relative,
+home-relative (`~\`), empty, quoted, or whitespace-padded PATH entry alike.
+It stops at such an entry unless each search already found its first
+match. Replace an earlier ambiguous entry with a fully qualified
+directory, without quotes or surrounding whitespace. Ordinary unquoted
+directories with spaces are supported. Shell aliases,
 functions, and cached shell resolutions are not inspected;
 check what your shell runs first, and select an unambiguous native Memhub
-on PATH. Custom Cargo install roots are still refused rather than guessing.
+on PATH. The default destination and global Cargo config use the same
+Cargo home: nonempty `CARGO_HOME` (relative to the working directory
+when not absolute), otherwise `.cargo` under Cargo's platform home.
+On Windows that is `USERPROFILE`, or the Windows profile folder if
+unset or empty, not Memhub's `HOME`-first database location. Custom
+Cargo install roots are still refused rather than guessing.
 
 Cargo still builds with the lockfile and its normal target cache, including
 the `build.rs` model assets under `OUT_DIR` (cold builds still need the

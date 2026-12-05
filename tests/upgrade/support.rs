@@ -60,7 +60,7 @@
 //! - `commands::status::run`
 //! - `commands::pending_write::{insert_pending_write, propose_fact, ...}`
 //! - `commands::upgrade::{sync_skills, verify_global, verify_last,
-//!   write_last_upgrade, cargo_bin_path, abbrev,
+//!   write_last_upgrade, abbrev,
 //!   detect_codex_sessions_dir, detect_claude_transcripts_dir}`
 //! - `commands::sync::expand_home`, `commands::doctor::run`
 //!

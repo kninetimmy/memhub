@@ -74,8 +74,10 @@ change.
 Before #491, `cargo install --path . --force --locked` wrote to Cargo's
 real bin, then upgrade offered to symlink a `~/.local/bin/memhub` shadow
 there (a Windows copy if symlinking failed).
-An already-linked path was left alone; declining printed `ln -sf` guidance
-but did not stop migration. Hooks ran from the installed binary.
+It left a symlink to Cargo alone but offered to repoint one from another
+copy to Cargo. Now it keeps that link and, with approval, updates only
+the executable it points to. Declining the old fix printed `ln -sf`
+guidance but did not stop migration. Hooks ran from the installed binary.
 Now the preview gates replacement and migration, and hooks run from
 the private build.
 

@@ -11,7 +11,7 @@ use crate::commands::sync::sha256_file;
 use crate::fs_identity::{FileIdentity, file_identity, file_info_from_handle};
 use crate::{MemhubError, Result};
 
-use super::{bin_name, cargo_bin_path, now_stamp};
+use super::{bin_name, cargo_home, install_root_override, now_stamp};
 
 pub(super) const BUILD_COMMAND: &str =
     "cargo install --path . --locked (isolated install root; normal build cache)";
@@ -41,7 +41,15 @@ impl Selected {
 
 impl Preview {
     pub(super) fn discover(cwd: &Path) -> Result<Self> {
-        let cargo_bin = cwd.join(cargo_bin_path()?);
+        let home = cargo_home::resolve(cwd)?;
+        let cargo_bin = home.join("bin").join(bin_name());
+        if let Some(reason) = install_root_override(cwd, &home) {
+            return Err(MemhubError::InvalidInput(format!(
+                "Cargo's install destination is overridden ({reason}); cannot preview the \
+                 default destination {} as Cargo's install path. Unset the override and retry.",
+                cargo_bin.display()
+            )));
+        }
         let cargo_identity = match file_identity(&cargo_bin) {
             Ok(identity) => Some(identity),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -211,21 +219,30 @@ type WindowsCandidates = [Option<PathBuf>; 3];
 
 fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    // Check before split_paths strips quotes: PowerShell can skip a
-    // literally quoted directory that other lookups search.
-    #[cfg(windows)]
-    if path.as_encoded_bytes().contains(&b'"') {
-        return Err(MemhubError::InvalidInput(
-            "cannot resolve Windows command selection: PATH contains literal quotes; \
-             remove the quotes from PATH entries (spaces do not need quoting) and retry"
-                .to_string(),
-        ));
-    }
-    let dirs: Vec<_> = std::env::split_paths(&path)
-        .map(|dir| cwd.join(dir))
-        .collect();
     #[cfg(windows)]
     {
+        // Read the raw spelling before split_paths can strip quotes. Each
+        // shell must find its first match without relying on how it handles
+        // whitespace, relative paths (including tilde and drive-relative
+        // paths), or empty entries. Later entries cannot change that match.
+        let mut dirs = Vec::new();
+        let ambiguous = if path.is_empty() {
+            None
+        } else {
+            path.as_encoded_bytes()
+                .split(|&byte| byte == b';')
+                .find(|entry| {
+                    let Ok(dir) = std::str::from_utf8(entry) else {
+                        return true;
+                    };
+                    let path = Path::new(dir);
+                    if dir.trim() != dir || dir.contains('"') || !path.is_absolute() {
+                        return true;
+                    }
+                    dirs.push(path);
+                    false
+                })
+        };
         let extensions = match std::env::var("PATHEXT") {
             Ok(extensions) => extensions,
             Err(std::env::VarError::NotPresent) => ".COM;.EXE;.BAT;.CMD".to_string(),
@@ -258,26 +275,18 @@ fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)
         let ps_names: Vec<_> = std::iter::once("memhub.ps1".to_string())
             .chain(cmd_names.iter().cloned())
             .collect();
-        // PowerShell expands tilde using Windows' profile folder, which
-        // can differ from the inherited home variables. Don't guess a
-        // later match if a home-relative directory could have won.
-        let home_entry = std::env::split_paths(&path).enumerate().find(|(_, dir)| {
-            let dir = dir.to_string_lossy();
-            let dir = dir.trim_start();
-            dir == "~" || dir.starts_with(r"~\")
-        });
-        let powershell = if let Some((i, dir)) = home_entry {
-            Some(first_match(&dirs[..i], &ps_names)?.ok_or_else(|| {
-                MemhubError::InvalidInput(format!(
-                    "cannot resolve Windows command selection: PowerShell can expand \
-                     the home-relative PATH entry {}; use an absolute directory and retry",
-                    dir.display()
-                ))
-            })?)
-        } else {
-            first_match(&dirs, &ps_names)?
-        };
+        let powershell = first_match(&dirs, &ps_names)?;
         let bash = first_match(&dirs, &["memhub", bin_name()])?;
+        if let Some(entry) = ambiguous
+            && [&cmd, &powershell, &bash].into_iter().any(Option::is_none)
+        {
+            return Err(MemhubError::InvalidInput(format!(
+                "cannot resolve Windows command selection: ambiguous PATH entry {:?} before \
+                 a first match; use fully qualified directories without quotes or surrounding \
+                 whitespace and retry",
+                String::from_utf8_lossy(entry)
+            )));
+        }
         if cmd == powershell && cmd == bash {
             Ok((cmd, None))
         } else {
@@ -286,6 +295,9 @@ fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)
     }
     #[cfg(not(windows))]
     {
+        let dirs: Vec<_> = std::env::split_paths(&path)
+            .map(|dir| cwd.join(dir))
+            .collect();
         Ok((first_match(&dirs, &[bin_name()])?, None))
     }
 }
