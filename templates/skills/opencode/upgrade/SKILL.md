@@ -19,9 +19,9 @@ Workflow:
 - Do not commit anything.
 
 Before #491, the preview could be skipped for a requested upgrade, and
-upgrade described a `~/.local/bin` symlink fix and migrated with the Cargo
-copy. Now preview both paths and upgrade only the selected native
-Memhub executable. If Windows command selection is ambiguous or the
-PATH entry is a script, stop; do not bypass the check with a Cargo
-install. Native format checks cannot certify that a compiled file
-is not a shim.
+upgrade installed into Cargo's real bin, offered a `~/.local/bin` symlink
+fix, and migrated with the Cargo copy. Now preview both paths and upgrade
+only the selected native Memhub executable. If Windows command selection
+is ambiguous or the PATH entry is a script, stop; do not bypass the check
+with a Cargo install. Native format checks cannot certify that a compiled
+file is not a shim.

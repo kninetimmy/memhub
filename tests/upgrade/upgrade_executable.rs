@@ -73,6 +73,7 @@ impl Fixture {
             )
             .env("PATHEXT", ".EXE;.CMD")
             .env_remove("CARGO_INSTALL_ROOT")
+            .env_remove("MEMHUB_UPGRADE_APPROVED_TARGET")
             .env_remove("MEMHUB_UPGRADE_FRESH_BUILD")
             .env("MEMHUB_LOG", "off")
             .env("UPGRADE_TEST_BUILD", BUILT)
@@ -127,8 +128,10 @@ impl Fixture {
             use std::{env, fs, path::PathBuf};
             fn main() {
                 let args: Vec<_> = env::args_os().skip(1).collect();
+                let root = PathBuf::from(env::var_os("UPGRADE_TEST_ROOT").unwrap());
                 if args.first().is_some_and(|arg| arg == "metadata") {
                     assert_eq!(&args[1..], ["--no-deps", "--format-version", "1", "--locked", "--offline"]);
+                    fs::write(root.join("metadata-ran"), b"yes").unwrap();
                     let target = env::var_os("UPGRADE_TEST_TARGET_DIR").map(PathBuf::from)
                         .unwrap_or_else(|| env::current_dir().unwrap().join("target"));
                     // This disposable Windows path needs only backslash escaping.
@@ -137,7 +140,6 @@ impl Fixture {
                 }
                 assert_eq!(args.len(), 6, "staging must not redirect the build cache");
                 assert_eq!(&args[..5], ["install", "--path", ".", "--locked", "--root"]);
-                let root = PathBuf::from(env::var_os("UPGRADE_TEST_ROOT").unwrap());
                 let install = PathBuf::from(&args[5]);
                 assert!(install.starts_with(&root));
                 fs::write(root.join("build-ran"), b"yes").unwrap();
@@ -196,6 +198,8 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
     let shim = File::create(&stale_shim).unwrap();
     shim.set_modified(std::time::UNIX_EPOCH).unwrap();
     drop(shim);
+    let stale_old = f.cargo.with_extension("exe.old-stale");
+    fs::write(&stale_old, b"old executable fixture").unwrap();
     let unchanged = || {
         assert!(
             fs::read(&f.portable).unwrap() == old,
@@ -211,6 +215,7 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
             stale_shim.exists(),
             "stale shim was swept before verification"
         );
+        assert!(stale_old.exists(), ".old-* was swept before verification");
     };
 
     let text = assert_ok(
@@ -237,6 +242,11 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
     assert!(!f.home.join(".memhub/last_upgrade.json").exists());
     unchanged();
 
+    assert_refused(
+        f.upgrade(BUILT).arg("--staged").output().unwrap(),
+        "lacks an approved target",
+    );
+    assert!(!f.home.join(".memhub/last_upgrade.json").exists());
     assert_refused(
         f.upgrade(&f.portable).arg("--finish").output().unwrap(),
         "lacks the internal fresh-build handoff",
@@ -306,6 +316,40 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
         !stale_shim.exists(),
         "verified upgrade did not sweep stale shim"
     );
+    assert!(!stale_old.exists(), "verified upgrade did not sweep .old-*");
+}
+
+#[test]
+fn upgrade_refuses_unlaunchable_fresh_build_before_replacement() {
+    let f = Fixture::new();
+    f.prepare_db();
+    f.stub_cargo();
+    copy_prior_build(&f.portable);
+    fs::copy(&f.portable, &f.cargo).unwrap();
+    let old = fs::read(&f.portable).unwrap();
+    let original_db = fs::read(&f.database).unwrap();
+
+    // Pass the native header check but supply no PE image the host can load.
+    let mut header = [0; 68];
+    header[..2].copy_from_slice(b"MZ");
+    header[60] = 64;
+    header[64..].copy_from_slice(b"PE\0\0");
+    let invalid = f.scratch.path().join("unlaunchable.exe");
+    fs::write(&invalid, header).unwrap();
+    assert_refused(
+        f.upgrade(BUILT)
+            .arg("--yes")
+            .env("UPGRADE_TEST_BUILD", invalid)
+            .output()
+            .unwrap(),
+        "fresh build could not run --version on this host",
+    );
+    assert!(f.scratch.path().join("build-ran").exists());
+    assert!(fs::read(&f.portable).unwrap() == old);
+    assert!(fs::read(&f.cargo).unwrap() == old);
+    assert!(fs::read(&f.database).unwrap() == original_db);
+    assert!(!f.migrated());
+    assert_ok(f.command(&f.portable).arg("--version").output().unwrap());
 }
 
 #[test]
@@ -377,14 +421,34 @@ fn upgrade_refuses_cargo_build_output_and_hard_link_alias_before_install() {
             fs::hard_link(&f.portable, output_dir.join("memhub.exe")).unwrap();
         }
         let original_db = fs::read(&f.database).unwrap();
-        let mut command = f.upgrade(BUILT);
-        if aliased {
-            command.env("UPGRADE_TEST_TARGET_DIR", configured);
-        }
+        let command = || {
+            let mut cmd = f.upgrade(BUILT);
+            if aliased {
+                cmd.env("UPGRADE_TEST_TARGET_DIR", &configured);
+            }
+            cmd
+        };
+        let text = assert_ok(command().arg("--dry-run").output().unwrap());
+        let pending = "Cargo build layout check pending";
+        assert!(text.contains(pending), "{text}");
+        assert!(!text.contains("would run:"), "{text}");
+        let json = assert_ok(command().args(["--dry-run", "--json"]).output().unwrap());
+        let report: Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            report["build_preflight"]
+                .as_str()
+                .unwrap()
+                .contains(pending)
+        );
+        assert!(report["would_run"].is_null());
+        assert!(!f.scratch.path().join("metadata-ran").exists());
+        assert!(!f.scratch.path().join("build-ran").exists());
+        assert!(fs::read(&f.database).unwrap() == original_db);
         assert_refused(
-            command.arg("--yes").output().unwrap(),
+            command().arg("--yes").output().unwrap(),
             "overlaps Cargo's release output",
         );
+        assert!(f.scratch.path().join("metadata-ran").exists());
         assert!(!f.scratch.path().join("build-ran").exists());
         assert!(fs::read(&f.portable).unwrap() == old);
         assert!(fs::read(&f.cargo).unwrap() == old);
@@ -480,6 +544,69 @@ fn windows_shell_disagreement_and_unrecognized_native_candidate_block_upgrade() 
     );
     assert_eq!(fs::read(&f.portable).unwrap(), fs::read(other).unwrap());
     assert!(!f.scratch.path().join("build-ran").exists());
+}
+
+#[test]
+fn literal_quotes_in_windows_path_cannot_hide_a_portable_executable() {
+    let f = Fixture::with_portable_dir("portable with spaces");
+    f.prepare_db();
+    f.stub_cargo();
+    copy_prior_build(&f.portable);
+    fs::copy(&f.portable, &f.cargo).unwrap();
+    let old = fs::read(&f.portable).unwrap();
+    let original_db = fs::read(&f.database).unwrap();
+    let portable_dir = f.portable.parent().unwrap();
+    let path = format!(
+        "\"{}\";{};{}",
+        f.cargo.parent().unwrap().display(),
+        portable_dir.display(),
+        f.scratch.path().display()
+    );
+    // PowerShell skips the quoted Cargo directory. Observe its selection
+    // without executing either PATH candidate.
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let selected = assert_ok(
+        f.command(powershell)
+            .env("PATH", &path)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+                 [Console]::Write((Get-Command memhub -CommandType Application -ErrorAction Stop).Source)",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(Path::new(&selected), f.portable);
+    for flags in [&["--dry-run", "--json"][..], &[][..], &["--yes"][..]] {
+        assert_refused(
+            f.upgrade(BUILT)
+                .env("PATH", &path)
+                .args(flags)
+                .output()
+                .unwrap(),
+            "PATH contains literal quotes",
+        );
+    }
+
+    // An ordinary unquoted directory with spaces still wins on PATH.
+    let text = assert_ok(
+        f.upgrade(BUILT)
+            .args(["--dry-run", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let report: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["path_executable"], f.portable.to_str().unwrap());
+    assert_eq!(report["needs_path_approval"], true);
+    assert!(!f.scratch.path().join("metadata-ran").exists());
+    assert!(!f.scratch.path().join("build-ran").exists());
+    assert!(fs::read(&f.portable).unwrap() == old);
+    assert!(fs::read(&f.cargo).unwrap() == old);
+    assert!(fs::read(&f.database).unwrap() == original_db);
+    assert!(!f.migrated());
 }
 
 #[test]

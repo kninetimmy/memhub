@@ -71,8 +71,9 @@ change.
 
 ## What it does, in order
 
-Before #491, upgrade installed into Cargo's bin, then offered to symlink
-a `~/.local/bin/memhub` shadow there (a Windows copy if symlinking failed).
+Before #491, `cargo install --path . --force --locked` wrote to Cargo's
+real bin, then upgrade offered to symlink a `~/.local/bin/memhub` shadow
+there (a Windows copy if symlinking failed).
 An already-linked path was left alone; declining printed `ln -sf` guidance
 but did not stop migration. Hooks ran from the installed binary.
 Now the preview gates replacement and migration, and hooks run from
@@ -85,9 +86,10 @@ the private build.
    even with `--yes`. Check that your shell runs the selected Memhub;
    this check cannot certify that a compiled executable is not a shim.
 2. **Build and replace:** use Cargo's normal build cache and a disposable
-   install root. Stage the binary beside the resolved PATH target. A
-   failed replacement leaves the old binary in place. No distinct
-   Cargo copy or symlink is rewritten.
+   install root. Run the private build with `--version` before staging it
+   beside the resolved PATH target. If it cannot launch or replacement
+   fails, the old binary stays in place. No distinct Cargo copy or symlink
+   is rewritten.
 3. **Skill-wrapper resync (decision 97):** for each agent dir that
    *already exists* — `~/.claude/commands/` (flat `*.md`),
    `~/.codex/skills/` (dir-per-skill) — copies the source repo's
@@ -153,7 +155,9 @@ the private build.
 
 Windows locks a running `.exe`. When upgrading its own image, memhub
 relaunches from a temporary copy and the original exits to release the
-lock. This is automatic with a terminal, or requires `--allow-self-stage`
+lock. Before #491, `--staged` did not require a parent preview; it now
+requires and rechecks the parent's approved preview. The relaunch is
+automatic with a terminal, or requires `--allow-self-stage`
 unattended (separate from `--yes`). Older instructions described an exit 0
 handoff; the invoking shell now receives exit 3, not a completion result.
 

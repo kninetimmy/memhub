@@ -16,13 +16,16 @@
 //! with Cargo's destination, and installs to neither during the build.
 //! It atomically replaces only the approved native executable, preserving
 //! symlinks by updating their target. A locked file is not renamed aside.
-//! Legacy `.old-*` leftovers are still swept after a verified replacement.
+//! The stale shim and legacy `.old-*` sweeps now run after verified
+//! replacement instead of during preflight.
 //! The finish process runs from the private Cargo artifact and checks the
 //! selected executable against it before starting any database work.
 //!
 //! Windows still stages a temporary copy and exits with code 3 when this
 //! process itself locks the destination. Non-interactive staging needs
 //! `--allow-self-stage`; this is separate from approving a PATH mismatch.
+//! Before #491, `--staged` skipped self-relaunch without a parent preview;
+//! now the staged child requires and rechecks that approved preview.
 
 mod executable;
 mod prune_report;
@@ -459,8 +462,7 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Previ
     let target = preview.target()?;
     preview.guard_build(cwd)?;
     println!("==> {}", executable::BUILD_COMMAND);
-    let build = executable::Scratch::build(cwd)?;
-    let fresh = build.binary().canonicalize()?;
+    let (build, fresh) = executable::Scratch::build(cwd)?;
     let handoff = serde_json::to_vec(&executable::FinishHandoff::new(target, &fresh)?)?;
     preview.install(cwd, &fresh)?;
     println!("==> verified PATH executable: {}", target.path.display());
@@ -1239,6 +1241,14 @@ fn confirm(prompt: &str, yes: bool) -> bool {
 // ---------------------------------------------------------------------
 
 fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview) -> Result<()> {
+    // Keep preview read-only: only a real run asks Cargo about its output layout.
+    let build_if_clear = preview
+        .target()
+        .is_ok()
+        .then_some(executable::BUILD_COMMAND);
+    let build_preflight = build_if_clear.map(|_| {
+        "Cargo build layout check pending; a real run checks for output overlap before building"
+    });
     let head = db::latest_schema_version().to_string();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -1324,7 +1334,9 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview)
             "{}",
             json!({
                 "dry_run": true,
-                "would_run": preview.target().is_ok().then_some(executable::BUILD_COMMAND),
+                "would_run": null,
+                "build_if_preflight_passes": build_if_clear,
+                "build_preflight": build_preflight,
                 "head_schema": head,
                 "path_shadow": preview.state(),
                 "cargo_destination": preview.cargo_bin,
@@ -1388,8 +1400,9 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview)
         );
     }
     preview.print();
-    if preview.target().is_ok() {
-        println!("  would run:    {}", executable::BUILD_COMMAND);
+    if let (Some(preflight), Some(build)) = (build_preflight, build_if_clear) {
+        println!("  preflight:    {preflight}");
+        println!("  build if clear: {build}");
     }
     println!("  head schema:  {head}");
     if would_prune > 0 {

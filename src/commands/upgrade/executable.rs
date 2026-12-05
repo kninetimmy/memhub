@@ -5,7 +5,7 @@ mod build_layout;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::commands::sync::sha256_file;
 use crate::fs_identity::{FileIdentity, file_identity, file_info_from_handle};
@@ -211,6 +211,16 @@ type WindowsCandidates = [Option<PathBuf>; 3];
 
 fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)> {
     let path = std::env::var_os("PATH").unwrap_or_default();
+    // Check before split_paths strips quotes: PowerShell can skip a
+    // literally quoted directory that other lookups search.
+    #[cfg(windows)]
+    if path.as_encoded_bytes().contains(&b'"') {
+        return Err(MemhubError::InvalidInput(
+            "cannot resolve Windows command selection: PATH contains literal quotes; \
+             remove the quotes from PATH entries (spaces do not need quoting) and retry"
+                .to_string(),
+        ));
+    }
     let dirs: Vec<_> = std::env::split_paths(&path)
         .map(|dir| cwd.join(dir))
         .collect();
@@ -432,7 +442,7 @@ impl Scratch {
         Ok(Self(dir))
     }
 
-    pub(super) fn build(cwd: &Path) -> Result<Self> {
+    pub(super) fn build(cwd: &Path) -> Result<(Self, PathBuf)> {
         let scratch = Self::create(&std::env::temp_dir(), "upgrade-build")?;
         let status = build_command(cwd, &scratch.0.join("install"))
             .status()
@@ -440,7 +450,7 @@ impl Scratch {
         if !status.success() {
             return Err(build_error(format!("build/install failed ({status})")));
         }
-        let fresh = scratch.binary();
+        let fresh = scratch.0.join("install").join("bin").join(bin_name());
         if !native_executable(&fresh, &fresh)
             .map_err(|e| path_error("read the fresh build at", &fresh, e))?
         {
@@ -448,11 +458,26 @@ impl Scratch {
                 "Cargo did not produce a native executable".to_string(),
             ));
         }
-        Ok(scratch)
-    }
-
-    pub(super) fn binary(&self) -> PathBuf {
-        self.0.join("install").join("bin").join(bin_name())
+        // A native header does not prove that the host can load the image
+        // (e.g. Cargo can successfully cross-build). Probe only our private build.
+        let fresh = fresh.canonicalize()?;
+        let status = Command::new(&fresh)
+            .arg("--version")
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|e| {
+                build_error(format!(
+                    "fresh build could not run --version on this host ({e})"
+                ))
+            })?;
+        if !status.success() {
+            return Err(build_error(format!(
+                "fresh build could not run --version on this host ({status})"
+            )));
+        }
+        Ok((scratch, fresh))
     }
 }
 

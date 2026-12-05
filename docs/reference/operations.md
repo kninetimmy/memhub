@@ -1835,8 +1835,11 @@ upgrade shows the possible paths and refuses even with `--yes`. A
 home-relative `~\` PATH entry before the first PowerShell match also
 blocks preview and upgrade: PowerShell can expand it to its profile
 folder, which may differ from the inherited home variables. Replace
-that entry with an absolute directory. Shell
-aliases, functions, and cached shell resolutions are not inspected;
+that entry with an absolute directory. Windows PATH entries containing
+literal double quotes block preview and upgrade too: PowerShell can skip
+a quoted entry that another lookup would search. Remove the quotes;
+ordinary unquoted directories with spaces are supported. Shell aliases,
+functions, and cached shell resolutions are not inspected;
 check what your shell runs first, and select an unambiguous native Memhub
 on PATH. Custom Cargo install roots are still refused rather than guessing.
 
@@ -1849,8 +1852,13 @@ if the PATH entry or Cargo destination overlaps release output, including
 aliases of the executable, upgrade refuses before running the build.
 Put a standalone copy on PATH and clear any overlapping Cargo alias.
 Build and replacement are now single attempts even on a staged run.
+Before #491, Cargo success alone was enough to install the build to its
+real bin, even for a target the host could not run. Now upgrade runs
+`--version` from the private build before replacing anything. It never
+launches a PATH candidate to identify it. If the host cannot run the private
+build, upgrade leaves the original executable in place and does not migrate.
 The build is staged beside the resolved PATH target, then renamed over
-it in one operation: a failed replacement leaves the original
+it in one operation: a failed replacement also leaves the original
 in place. Existing symlinks are kept; replacing a hard-linked entry does
 not update its other names. A distinct Cargo copy is neither created nor
 updated. An already-linked PATH entry still needs no mismatch prompt when
@@ -1858,10 +1866,15 @@ it resolves to the same Cargo file, and is not rewritten; its target is
 updated. Upgrade no longer rewrites Cargo's installed-package
 metadata. On Windows, `--allow-self-stage` still permits unattended
 self-relaunch (exit 3, result pending); it is not mismatch approval.
+Previously, `upgrade --staged` skipped another self-relaunch and ran
+without a parent preview. It still skips another relaunch, but now
+requires and rechecks the parent's approved preview before building.
+This restriction is specific to `upgrade --staged`, not other subcommands.
 Close hosts holding a lock if replacement fails; upgrade no longer moves
-locked images aside. Legacy `.old-*` leftovers still get a best-effort sweep.
-The stale Windows staging-shim sweep used to run in preflight; now it
-runs only after verified replacement, so a refusal does not remove shims.
+locked images aside. The Windows sweeps of legacy `.old-*` install leftovers
+and stale temporary staging shims used to run in preflight. Both are still
+best-effort, but now run only after verified replacement, so a refusal
+does not remove either.
 
 After byte verification, installed-skill resync (decision 97; below) and GC
 still run best-effort. Both the real and human dry-run reports skip GC if
@@ -1920,8 +1933,13 @@ and prints a per-instance
 per-file hooks line (`--json` carries `skills` and `hooks` arrays).
 Restart running hosts and memhub servers after a successful upgrade.
 The preview still includes would-sync skill counts and would-add hook entries.
+Preview does not invoke Cargo to check its layout. If PATH selection permits
+an upgrade, text and JSON report that the build layout check is pending:
+a real run still checks for output overlap and can refuse before building.
 In dry-run JSON, `would_run` used to be a fixed Cargo install command
-string; it now describes the scratch install or is `null` if blocked.
+string; it is now `null`. `build_preflight` reports the pending check and
+`build_if_preflight_passes` gives the conditional scratch install command.
+Both are `null` when the PATH comparison already blocks the upgrade.
 The existing `path_shadow` string now describes the general PATH/Cargo
 comparison, not the special `~/.local/bin` symlink. Consumers should not
 match the old strings or assume `would_run` is non-null. New keys are
