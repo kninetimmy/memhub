@@ -60,7 +60,7 @@
 //! - `commands::status::run`
 //! - `commands::pending_write::{insert_pending_write, propose_fact, ...}`
 //! - `commands::upgrade::{sync_skills, verify_global, verify_last,
-//!   write_last_upgrade, cargo_bin_path, local_bin_shadow, abbrev,
+//!   write_last_upgrade, cargo_bin_path, abbrev,
 //!   detect_codex_sessions_dir, detect_claude_transcripts_dir}`
 //! - `commands::sync::expand_home`, `commands::doctor::run`
 //!
@@ -85,20 +85,52 @@
 //! however deep into this closure the *child's own* execution goes.
 use std::env;
 use std::ffi::OsString;
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// Existing phase-only tests don't build or install anything. Use Cargo's
-/// test binary as both the PATH executable and the trusted build fixture.
+/// Isolate PATH for a read-only upgrade preview or ordinary CLI call.
 pub fn upgrade_child() -> Command {
     let binary = Path::new(env!("CARGO_BIN_EXE_memhub"));
     let mut child = Command::new(binary);
     child
         .env("PATH", binary.parent().unwrap())
-        .env("PATHEXT", ".exe")
-        .env("MEMHUB_UPGRADE_FRESH_BUILD", binary);
+        .env("PATHEXT", ".exe");
     child
+}
+
+/// Phase-only tests run Cargo's test binary as the build and a separate,
+/// disposable copy as the installed executable. Retain the returned dir
+/// guard until the command finishes.
+pub fn upgrade_test_command(args: &[&str]) -> (Command, Option<tempfile::TempDir>) {
+    let mut child = upgrade_child();
+    let active = args.contains(&"--finish").then(|| {
+        static SHA256: OnceLock<String> = OnceLock::new();
+        let built = Path::new(env!("CARGO_BIN_EXE_memhub"));
+        let sha256 = SHA256.get_or_init(|| memhub::commands::sync::sha256_file(built).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(built.file_name().unwrap());
+        std::fs::copy(built, &path).unwrap();
+        let mut input = tempfile::tempfile().unwrap();
+        write_finish_handoff(&mut input, &path, sha256);
+        input.rewind().unwrap();
+        child.env("PATH", dir.path()).stdin(input);
+        dir
+    });
+    (child, active)
+}
+
+pub fn write_finish_handoff(input: impl Write, path: &Path, sha256: &str) {
+    serde_json::to_writer(
+        input,
+        &serde_json::json!({
+            "path": path,
+            "resolved": path.canonicalize().unwrap(),
+            "sha256": sha256,
+        }),
+    )
+    .unwrap();
 }
 
 static ENV_LOCK: OnceLock<RwLock<()>> = OnceLock::new();

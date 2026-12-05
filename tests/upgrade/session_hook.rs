@@ -288,7 +288,7 @@ fn upgrade_env(cmd: &mut Command, home: &Path) {
 }
 
 fn upgrade(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    let mut cmd = crate::support::upgrade_child();
+    let (mut cmd, _active) = crate::support::upgrade_test_command(args);
     cmd.arg("upgrade").args(args).current_dir(cwd);
     upgrade_env(&mut cmd, home);
     let out = cmd.output().expect("spawn upgrade");

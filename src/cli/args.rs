@@ -174,8 +174,8 @@ pub enum TopLevelCommand {
         /// Skip the read-only per-repo prune summary.
         #[arg(long)]
         no_prune_scan: bool,
-        /// Internal: set on the re-exec'd freshly installed binary to
-        /// run only the migrate + verify pass.
+        /// Internal: set on the private fresh build to run only the
+        /// migrate + verify pass after checking the PATH executable.
         #[arg(long, hide = true)]
         finish: bool,
         /// Internal: set on the Windows staged temp copy so it runs the

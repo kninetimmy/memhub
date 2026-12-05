@@ -9,15 +9,16 @@
 //! even if the PATH fix was declined or failed. Windows staged away from
 //! Cargo's build/install paths and unconditionally renamed its existing
 //! install destination to `memhub.exe.old-*` before building, restoring it
-//! on failure if possible.
+//! on failure if possible. A staged Windows run retried Cargo up to three
+//! times; now the scratch build and replacement each get one attempt.
 //!
 //! After #491, orchestration previews and compares the actual PATH entry
 //! with Cargo's destination, and installs to neither during the build.
 //! It atomically replaces only the approved native executable, preserving
 //! symlinks by updating their target. A locked file is not renamed aside.
 //! Legacy `.old-*` leftovers are still swept after a verified replacement.
-//! The finish process checks the PATH executable against the fresh build
-//! before starting any database work, including when invoked by older code.
+//! The finish process runs from the private Cargo artifact and checks the
+//! selected executable against it before starting any database work.
 //!
 //! Windows still stages a temporary copy and exits with code 3 when this
 //! process itself locks the destination. Non-interactive staging needs
@@ -26,7 +27,7 @@
 mod executable;
 mod prune_report;
 
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -48,7 +49,7 @@ pub struct UpgradeArgs {
     pub also: Vec<PathBuf>,
     pub dry_run: bool,
     pub json: bool,
-    /// Hidden: set on the re-exec'd child so it runs only the migrate +
+    /// Hidden: set on the private build so it runs only the migrate +
     /// verify pass and does not recurse into install / re-exec.
     pub finish: bool,
     /// Hidden: set on the Windows staged temp copy so it runs the real
@@ -136,10 +137,9 @@ pub fn run(cwd: &Path, args: UpgradeArgs) -> Result<()> {
         return verify_last();
     }
     if args.finish {
-        if let Err(e) = executable::verify_finish(cwd) {
-            if std::env::var_os(executable::BUILD_ENV).is_some() {
-                write_last_upgrade(UpgradeReportState::Failed, &e.to_string());
-            }
+        let handoff = read_finish_handoff()?;
+        if let Err(e) = handoff.verify(cwd) {
+            write_last_upgrade(UpgradeReportState::Failed, &e.to_string());
             return Err(e);
         }
         return finish_phase(cwd, &args);
@@ -204,6 +204,23 @@ pub fn run(cwd: &Path, args: UpgradeArgs) -> Result<()> {
                 .to_string(),
         )),
     }
+}
+
+fn read_finish_handoff() -> Result<executable::FinishHandoff> {
+    let missing = || {
+        MemhubError::InvalidInput(
+            "upgrade --finish lacks the internal fresh-build handoff; build current source with \
+             `cargo build --release --locked` and invoke the built executable directly"
+                .to_string(),
+        )
+    };
+    let input = std::io::stdin();
+    if input.is_terminal() {
+        return Err(missing());
+    }
+    // Only the internal child reads this bounded pipe, never a caller's
+    // MEMHUB_UPGRADE_FRESH_BUILD path (including legacy invocations).
+    serde_json::from_reader(input.lock().take(64 * 1024)).map_err(|_| missing())
 }
 
 /// What `run()` should do once the OS / invocation facts are known.
@@ -428,6 +445,7 @@ fn sweep_stale_old_exes(cargo_bin: &Path, active: &Path) -> Vec<PathBuf> {
 fn prepare(cwd: &Path) -> Result<executable::Preview> {
     ensure_source_repo(cwd)?;
     let preview = executable::Preview::discover(cwd)?;
+    preview.reject_cargo_run(cwd)?;
     // Keep refusing user-configured install roots: this comparison reports
     // the default Cargo destination, not the destination of an overridden install.
     if let Some(reason) = install_root_override(cwd) {
@@ -444,7 +462,8 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Previ
     let target = preview.target()?;
     println!("==> {}", executable::BUILD_COMMAND);
     let build = executable::Scratch::build(cwd)?;
-    let fresh = build.binary();
+    let fresh = build.binary().canonicalize()?;
+    let handoff = serde_json::to_vec(&executable::FinishHandoff::new(target, &fresh)?)?;
     preview.install(cwd, &fresh)?;
     println!("==> verified PATH executable: {}", target.path.display());
     let old_exe_leftovers = if cfg!(windows) {
@@ -469,18 +488,8 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Previ
     //     `target/` (Cargo never GCs old hashes; memhub's bundled ONNX
     //     models make each stale artifact ~1 GB). Best-effort and never
     //     fatal — same posture as the skill resync and registry writes.
-    if args.no_gc {
-        println!("==> target gc: skipped (--no-gc)");
-    } else if cwd
-        .join("target")
-        .canonicalize()
-        .is_ok_and(|dir| target.resolved.starts_with(dir))
-        || target
-            .resolved
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("memhub-upgrade-"))
-    {
-        println!("==> target gc: skipped (the active executable is in a GC location)");
+    if let Some(reason) = gc_skip_reason(cwd, args, preview) {
+        println!("==> target gc: skipped ({reason})");
     } else {
         match crate::commands::gc::run(cwd, false) {
             Ok(out) => println!("==> target gc: {}", out.summary()),
@@ -488,11 +497,10 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Previ
         }
     }
 
-    // The finish process uses the verified PATH executable, never a distinct
-    // Cargo copy. It rechecks the fresh build before opening any databases.
+    // Launch the private build, not the PATH name that may have changed
+    // since installation. The child rechecks PATH before opening databases.
     // It doesn't resync skills, run GC, or prompt, so those flags stay here.
-    let mut child = finish_command(&target.path, cwd, args);
-    child.env(executable::BUILD_ENV, &fresh);
+    let mut child = finish_command(&fresh, cwd, args);
     if let Ok(js) = serde_json::to_string(&resync.agents) {
         child.env(SKILLS_ENV, js);
     }
@@ -508,12 +516,18 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Previ
             child.env(OLD_EXE_ENV, js);
         }
     }
-    let code = child
-        .status()
-        .map_err(|e| MemhubError::ExternalCommand {
-            command: format!("{} upgrade --finish", target.path.display()),
-            stderr: format!("could not re-exec freshly installed binary ({e})"),
-        })?
+    let mut child = child.spawn().map_err(|e| MemhubError::ExternalCommand {
+        command: format!("{} upgrade --finish", fresh.display()),
+        stderr: format!("could not launch the private fresh build ({e})"),
+    })?;
+    let sent = child
+        .stdin
+        .take()
+        .expect("piped finish stdin")
+        .write_all(&handoff);
+    let status = child.wait()?;
+    sent?;
+    let code = status
         .code()
         // A signal-killed child (`.code()` is None on Unix when it died to
         // a signal) must NOT read as success — map the unknown to failure
@@ -521,6 +535,31 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Previ
         .unwrap_or(1);
     drop(build);
     std::process::exit(code);
+}
+
+fn gc_skip_reason(
+    cwd: &Path,
+    args: &UpgradeArgs,
+    preview: &executable::Preview,
+) -> Option<&'static str> {
+    if args.no_gc {
+        return Some("--no-gc");
+    }
+    let Ok(target) = preview.target() else {
+        return Some("upgrade blocked");
+    };
+    if cwd
+        .join("target")
+        .canonicalize()
+        .is_ok_and(|dir| target.resolved.starts_with(dir))
+        || target
+            .resolved
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("memhub-upgrade-"))
+    {
+        return Some("the active executable is in a GC location");
+    }
+    None
 }
 
 /// The `--finish` re-exec: `--json`, `--no-hooks`, `--no-prune-scan` and `--also`. Kept
@@ -533,7 +572,7 @@ fn finish_command(executable: &Path, cwd: &Path, args: &UpgradeArgs) -> Command 
         .arg("upgrade")
         .arg("--finish")
         .current_dir(cwd)
-        .stdin(Stdio::inherit())
+        .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     if args.json {
@@ -577,7 +616,7 @@ fn ensure_source_repo(cwd: &Path) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------
-// Phase 2: migrate + verify (freshly installed binary)
+// Phase 2: migrate + verify (private fresh build)
 // ---------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1289,6 +1328,7 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview)
                 "path_executable": preview.selected.as_ref().map(|s| &s.path),
                 "resolved_path_executable": preview.selected.as_ref().map(|s| &s.resolved),
                 "needs_path_approval": preview.needs_approval(),
+                "conflicting_windows_paths": preview.conflicting_windows_paths,
                 "would_prune": would_prune,
                 // `would_fill`: the embedding fill would run here;
                 // `lacking_embeddings`: rows with no active-model vector,
@@ -1393,8 +1433,8 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview)
     for w in &warnings {
         println!("  warning:      {w}");
     }
-    if args.no_gc {
-        println!("  target gc:    skipped (--no-gc)");
+    if let Some(reason) = gc_skip_reason(cwd, args, preview) {
+        println!("  target gc:    skipped ({reason})");
     } else {
         match crate::commands::gc::run(cwd, true) {
             Ok(out) => println!("  target gc:    {}", out.summary()),

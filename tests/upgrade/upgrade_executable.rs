@@ -2,7 +2,7 @@
 //! cargo build is substituted, so there is no network or second Memhub build.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -25,10 +25,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_portable_dir("portable")
+    }
+
+    fn with_portable_dir(dir: &str) -> Self {
         let scratch = tempdir().unwrap();
         let source = scratch.path().join("source");
         let home = scratch.path().join("home");
-        let portable = scratch.path().join("portable").join("memhub.exe");
+        let portable = scratch.path().join(dir).join("memhub.exe");
         let cargo = home.join(".cargo").join("bin").join("memhub.exe");
         for dir in [
             &source,
@@ -67,7 +71,7 @@ impl Fixture {
                 ])
                 .unwrap(),
             )
-            .env("PATHEXT", ".exe;.cmd")
+            .env("PATHEXT", ".EXE;.CMD")
             .env_remove("CARGO_INSTALL_ROOT")
             .env_remove("MEMHUB_UPGRADE_FRESH_BUILD")
             .env("MEMHUB_LOG", "off")
@@ -123,12 +127,11 @@ impl Fixture {
             use std::{env, fs, path::PathBuf};
             fn main() {
                 let args: Vec<_> = env::args_os().skip(1).collect();
+                assert_eq!(args.len(), 6, "staging must not redirect the build cache");
                 assert_eq!(&args[..5], ["install", "--path", ".", "--locked", "--root"]);
-                assert_eq!(args[6], "--target-dir");
                 let root = PathBuf::from(env::var_os("UPGRADE_TEST_ROOT").unwrap());
                 let install = PathBuf::from(&args[5]);
-                let target = PathBuf::from(&args[7]);
-                assert!(install.starts_with(&root) && target.starts_with(&root));
+                assert!(install.starts_with(&root));
                 fs::write(root.join("build-ran"), b"yes").unwrap();
                 if env::var_os("UPGRADE_TEST_FAIL_BUILD").is_some() {
                     std::process::exit(2);
@@ -217,15 +220,15 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
 
     assert_refused(
         f.upgrade(&f.portable).arg("--finish").output().unwrap(),
-        "lacks a fresh build",
+        "lacks the internal fresh-build handoff",
     );
     assert_refused(
         f.upgrade(&f.portable)
             .arg("--finish")
-            .env("MEMHUB_UPGRADE_FRESH_BUILD", BUILT)
+            .env("MEMHUB_UPGRADE_FRESH_BUILD", &f.portable)
             .output()
             .unwrap(),
-        "does not match the fresh build",
+        "lacks the internal fresh-build handoff",
     );
     unchanged();
 
@@ -283,6 +286,150 @@ fn portable_upgrade_checks_approval_replacement_and_real_migration() {
 }
 
 #[test]
+fn approved_upgrade_does_not_create_cargo_copy_and_protects_active_target_from_gc() {
+    let f = Fixture::with_portable_dir("source/target");
+    f.prepare_db();
+    f.stub_cargo();
+    fs::copy(BUILT, &f.portable).unwrap();
+    File::options()
+        .append(true)
+        .open(&f.portable)
+        .unwrap()
+        .write_all(b"prior portable build")
+        .unwrap();
+    assert!(!f.cargo.exists());
+    let command = || {
+        let mut cmd = f.command(BUILT);
+        cmd.args(["upgrade", "--no-hooks", "--no-skills", "--no-prune-scan"]);
+        cmd
+    };
+    let preview = assert_ok(command().arg("--dry-run").output().unwrap());
+    let skipped = "skipped (the active executable is in a GC location)";
+    assert!(preview.contains(skipped), "{preview}");
+    assert!(!f.migrated());
+    assert!(!f.scratch.path().join("build-ran").exists());
+    let output = assert_ok(command().arg("--yes").output().unwrap());
+    assert!(output.contains(skipped), "{output}");
+    assert!(!f.cargo.exists(), "upgrade created a second executable");
+    assert!(fs::read(&f.portable).unwrap() == fs::read(BUILT).unwrap());
+    assert!(f.migrated());
+}
+
+#[test]
+fn upgrade_refuses_when_cargo_run_puts_the_source_build_on_path() {
+    let f = Fixture::with_portable_dir("source/target/release");
+    f.prepare_db();
+    fs::copy(BUILT, &f.portable).unwrap();
+    fs::copy(BUILT, &f.cargo).unwrap();
+    let profile = f.portable.parent().unwrap();
+    let deps = profile.join("deps");
+    fs::create_dir(&deps).unwrap();
+    assert_refused(
+        f.upgrade(&f.portable)
+            .args(["--yes", "--allow-self-stage"])
+            .env("CARGO_PKG_NAME", "memhub")
+            .env(
+                "PATH",
+                std::env::join_paths([profile, &deps, f.cargo.parent().unwrap()]).unwrap(),
+            )
+            .output()
+            .unwrap(),
+        "Cargo added the running source build",
+    );
+    assert!(!f.home.join(".memhub/last_upgrade.json").exists());
+    assert!(!f.migrated());
+}
+
+#[test]
+fn finish_refuses_selection_changed_after_verified_replacement() {
+    let f = Fixture::new();
+    f.prepare_db();
+    fs::copy(BUILT, &f.portable).unwrap();
+    // Even identical bytes at the other entry must not stand in for the
+    // approved target. A private build can run, but migration cannot start.
+    fs::hard_link(&f.portable, &f.cargo).unwrap();
+    let sha256 = memhub::commands::sync::sha256_file(Path::new(BUILT)).unwrap();
+    let mut input = tempfile::tempfile().unwrap();
+    crate::support::write_finish_handoff(&mut input, &f.portable, &sha256);
+    input.rewind().unwrap();
+    assert_refused(
+        f.upgrade(BUILT)
+            .arg("--finish")
+            .stdin(input)
+            .env("PATH", f.cargo.parent().unwrap())
+            .output()
+            .unwrap(),
+        "PATH selection or target changed",
+    );
+    File::options()
+        .append(true)
+        .open(&f.portable)
+        .unwrap()
+        .write_all(b"portable bytes changed after install")
+        .unwrap();
+    let mut input = tempfile::tempfile().unwrap();
+    crate::support::write_finish_handoff(&mut input, &f.portable, &sha256);
+    input.rewind().unwrap();
+    assert_refused(
+        f.upgrade(BUILT)
+            .arg("--finish")
+            .stdin(input)
+            .output()
+            .unwrap(),
+        "does not match the fresh build",
+    );
+    assert!(!f.migrated());
+}
+
+#[test]
+fn windows_shell_disagreement_and_unrecognized_native_candidate_block_upgrade() {
+    let f = Fixture::new();
+    fs::copy(BUILT, &f.cargo).unwrap();
+    let preview = || {
+        let output = assert_ok(
+            f.upgrade(BUILT)
+                .args(["--dry-run", "--json"])
+                .output()
+                .unwrap(),
+        );
+        serde_json::from_str::<Value>(&output).unwrap()
+    };
+    for (script, shell) in [
+        (f.portable.with_extension(""), 2),
+        (f.portable.with_extension("ps1"), 1),
+    ] {
+        fs::write(&script, b"# benign launcher fixture\n").unwrap();
+        let report = preview();
+        assert!(report["path_executable"].is_null(), "{report}");
+        assert!(report["would_run"].is_null(), "{report}");
+        assert_eq!(
+            report["conflicting_windows_paths"][0],
+            f.cargo.to_str().unwrap()
+        );
+        assert_eq!(
+            report["conflicting_windows_paths"][shell],
+            script.to_str().unwrap()
+        );
+        assert_refused(
+            f.upgrade(BUILT).arg("--yes").output().unwrap(),
+            "ambiguous Windows command selection",
+        );
+        assert_eq!(fs::read(&script).unwrap(), b"# benign launcher fixture\n");
+        fs::remove_file(script).unwrap();
+    }
+    assert_eq!(preview()["path_executable"], f.cargo.to_str().unwrap());
+    f.stub_cargo();
+    let other = f.scratch.path().join("cargo.exe");
+    fs::copy(&other, &f.portable).unwrap();
+    assert_refused(
+        f.upgrade(BUILT).arg("--yes").output().unwrap(),
+        "not a recognized native memhub executable",
+    );
+    assert_eq!(fs::read(&f.portable).unwrap(), fs::read(other).unwrap());
+    assert!(!f.scratch.path().join("build-ran").exists());
+}
+
+#[test]
 fn hard_link_identity_needs_no_mismatch_approval_and_launcher_is_never_replaced() {
     let f = Fixture::new();
     fs::copy(BUILT, &f.cargo).unwrap();
@@ -321,7 +468,7 @@ fn hard_link_identity_needs_no_mismatch_approval_and_launcher_is_never_replaced(
     fs::write(&launcher, b"@echo off\r\n").unwrap();
     assert_refused(
         f.upgrade(BUILT).arg("--yes").output().unwrap(),
-        "launchers are never replaced",
+        "launcher scripts are never replaced",
     );
     assert_eq!(fs::read(launcher).unwrap(), b"@echo off\r\n");
     assert!(!f.home.join(".memhub").exists());
@@ -330,7 +477,7 @@ fn hard_link_identity_needs_no_mismatch_approval_and_launcher_is_never_replaced(
     fs::write(&f.portable, b"@echo off\r\n").unwrap();
     assert_refused(
         f.upgrade(BUILT).arg("--yes").output().unwrap(),
-        "launchers are never replaced",
+        "launcher scripts are never replaced",
     );
     assert_eq!(fs::read(&f.portable).unwrap(), b"@echo off\r\n");
 }

@@ -5,14 +5,14 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::commands::sync::sha256_file;
 use crate::fs_identity::{FileIdentity, file_identity};
 use crate::{MemhubError, Result};
 
 use super::{bin_name, cargo_bin_path, now_stamp};
 
 pub(super) const BUILD_COMMAND: &str =
-    "cargo install --path . --locked (isolated install root and target directory)";
-pub(super) const BUILD_ENV: &str = "MEMHUB_UPGRADE_FRESH_BUILD";
+    "cargo install --path . --locked (isolated install root; normal build cache)";
 pub(super) const APPROVAL_ENV: &str = "MEMHUB_UPGRADE_APPROVED_TARGET";
 
 #[derive(PartialEq, Eq, serde::Serialize)]
@@ -20,6 +20,7 @@ pub(super) struct Preview {
     pub(super) cargo_bin: PathBuf,
     cargo_identity: Option<FileIdentity>,
     pub(super) selected: Option<Selected>,
+    pub(super) conflicting_windows_paths: Option<[Option<PathBuf>; 3]>,
 }
 
 #[derive(PartialEq, Eq, serde::Serialize)]
@@ -27,7 +28,7 @@ pub(super) struct Selected {
     pub(super) path: PathBuf,
     pub(super) resolved: PathBuf,
     identity: FileIdentity,
-    native: bool,
+    replaceable: bool,
 }
 
 impl Selected {
@@ -44,20 +45,28 @@ impl Preview {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(path_error("identify the Cargo destination", &cargo_bin, e)),
         };
-        let selected = path_entry(cwd)?
+        let (path, conflicting_windows_paths) = path_entry(cwd)?;
+        let selected = path
             .map(|path| -> Result<Selected> {
                 let resolved = path
                     .canonicalize()
                     .map_err(|e| path_error("resolve the PATH entry", &path, e))?;
                 let identity = file_identity(&resolved)
                     .map_err(|e| path_error("identify the PATH entry", &resolved, e))?;
-                let native = native_executable(&path, &resolved)
+                let replaceable = native_executable(&path, &resolved)
+                    .and_then(|native| {
+                        if native {
+                            has_memhub_description(&resolved)
+                        } else {
+                            Ok(false)
+                        }
+                    })
                     .map_err(|e| path_error("inspect the PATH entry", &path, e))?;
                 Ok(Selected {
                     path,
                     resolved,
                     identity,
-                    native,
+                    replaceable,
                 })
             })
             .transpose()?;
@@ -65,6 +74,7 @@ impl Preview {
             cargo_bin,
             cargo_identity,
             selected,
+            conflicting_windows_paths,
         })
     }
 
@@ -74,10 +84,40 @@ impl Preview {
             .is_some_and(|s| Some(&s.identity) != self.cargo_identity.as_ref())
     }
 
+    pub(super) fn reject_cargo_run(&self, cwd: &Path) -> Result<()> {
+        // On Windows Cargo injects the profile dir and its deps dir into
+        // PATH for DLLs. That can make the running bootstrap binary look
+        // like the user's installed executable.
+        if cfg!(windows)
+            && std::env::var("CARGO_PKG_NAME").as_deref() == Ok("memhub")
+            && let Ok(target) = self.target()
+            && target.is_running()?
+            && let Some(path) = std::env::var_os("PATH")
+            && let Some(dir) = target.resolved.parent()
+        {
+            let deps = dir.join("deps");
+            if std::env::split_paths(&path)
+                .any(|p| cwd.join(p).canonicalize().is_ok_and(|p| p == deps))
+            {
+                return Err(MemhubError::InvalidInput(format!(
+                    "Cargo added the running source build {} to PATH; use `cargo build --release --locked` \
+                     and invoke the built executable directly so upgrade sees your original PATH",
+                    target.path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn state(&self) -> &'static str {
         match &self.selected {
+            None if self.conflicting_windows_paths.is_some() => {
+                "ambiguous Windows command selection; upgrade blocked"
+            }
             None => "no memhub on PATH; upgrade blocked",
-            Some(s) if !s.native => "launcher or non-native file; upgrade blocked",
+            Some(s) if !s.replaceable => {
+                "not a recognized native memhub executable; upgrade blocked"
+            }
             Some(_) if self.cargo_identity.is_none() => "Cargo copy not found; approval required",
             Some(_) if self.needs_approval() => "different files; approval required",
             Some(_) => "same file; no mismatch approval required",
@@ -91,6 +131,14 @@ impl Preview {
             if s.path != s.resolved {
                 println!("  Resolves to:       {}", s.resolved.display());
             }
+        } else if let Some(paths) = &self.conflicting_windows_paths {
+            for (shell, path) in ["cmd", "PowerShell", "Git Bash"].into_iter().zip(paths) {
+                println!(
+                    "  {shell:17} {}",
+                    path.as_deref()
+                        .map_or_else(|| "(not found)".into(), |p| p.to_string_lossy())
+                );
+            }
         } else {
             println!("  PATH entry:        (not found)");
         }
@@ -98,12 +146,16 @@ impl Preview {
     }
 
     pub(super) fn target(&self) -> Result<&Selected> {
-        self.selected.as_ref().filter(|s| s.native).ok_or_else(|| {
-            MemhubError::InvalidInput(format!(
-                "{}. Put a native memhub executable on PATH and retry; launchers are never replaced",
-                self.state()
-            ))
-        })
+        self.selected
+            .as_ref()
+            .filter(|s| s.replaceable)
+            .ok_or_else(|| {
+                MemhubError::InvalidInput(format!(
+                    "{}. Put an unambiguous native memhub executable on PATH and retry; \
+                 launcher scripts are never replaced",
+                    self.state()
+                ))
+            })
     }
 
     pub(super) fn install(&self, cwd: &Path, fresh: &Path) -> Result<()> {
@@ -129,62 +181,120 @@ impl Preview {
                 e,
             )
         })?;
-        if path_entry(cwd)?.as_ref() != Some(&target.path) {
-            return Err(MemhubError::InvalidInput(
-                "PATH selection changed during replacement; not migrating instances".to_string(),
-            ));
-        }
+        require_selection(cwd, &target.path, &target.resolved)?;
         verify_bytes(&target.path, fresh)
     }
 }
 
-fn path_entry(cwd: &Path) -> Result<Option<PathBuf>> {
-    #[cfg(windows)]
-    let names = {
-        let extensions =
-            std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-        // PowerShell can resolve a .ps1 even when PATHEXT doesn't list it.
-        std::iter::once("memhub.ps1".to_string())
-            .chain(extensions.split(';').filter_map(|ext| {
-                let suffix = ext.strip_prefix('.')?;
-                (!suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_alphanumeric()))
-                    .then(|| format!("memhub.{suffix}"))
-            }))
-            .collect::<Vec<_>>()
-    };
-    #[cfg(not(windows))]
-    let names = [bin_name()];
+type WindowsCandidates = [Option<PathBuf>; 3];
 
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            for name in &names {
-                let candidate = cwd.join(&dir).join(name);
-                let metadata = match fs::metadata(&candidate) {
-                    Ok(meta) => meta,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(path_error("inspect a PATH candidate", &candidate, e)),
-                };
-                if !metadata.is_file() {
-                    continue;
-                }
-                #[cfg(unix)]
-                if !can_execute(&candidate)
-                    .map_err(|e| path_error("check execute access for", &candidate, e))?
+fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<_> = std::env::split_paths(&path)
+        .map(|dir| cwd.join(dir))
+        .collect();
+    #[cfg(windows)]
+    {
+        let extensions = match std::env::var("PATHEXT") {
+            Ok(extensions) => extensions,
+            Err(std::env::VarError::NotPresent) => ".COM;.EXE;.BAT;.CMD".to_string(),
+            Err(e) => {
+                return Err(MemhubError::InvalidInput(format!(
+                    "cannot inspect PATHEXT: {e}"
+                )));
+            }
+        };
+        let mut cmd_names = Vec::new();
+        for ext in extensions.split(';').filter(|ext| !ext.is_empty()) {
+            if !ext.starts_with('.') || ext.contains(['/', '\\', ':']) {
+                return Err(MemhubError::InvalidInput(format!(
+                    "cannot inspect PATHEXT entry {ext:?}"
+                )));
+            }
+            cmd_names.push(format!("memhub{}", ext.to_ascii_lowercase()));
+        }
+        let cmd = if std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none() {
+            first_match(&[cwd], &cmd_names)?
+        } else {
+            None
+        };
+        let cmd = match cmd {
+            Some(path) => Some(path),
+            None => first_match(&dirs, &cmd_names)?,
+        };
+        // The invoking shell cannot be inferred from a cargo-run child.
+        // Look for disagreements instead of pretending PATHEXT is universal.
+        let ps_names: Vec<_> = std::iter::once("memhub.ps1".to_string())
+            .chain(cmd_names.iter().cloned())
+            .collect();
+        let powershell = first_match(&dirs, &ps_names)?;
+        let bash = first_match(&dirs, &["memhub", bin_name()])?;
+        if cmd == powershell && cmd == bash {
+            Ok((cmd, None))
+        } else {
+            Ok((None, Some([cmd, powershell, bash])))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok((first_match(&dirs, &[bin_name()])?, None))
+    }
+}
+
+fn first_match(dirs: &[impl AsRef<Path>], names: &[impl AsRef<str>]) -> Result<Option<PathBuf>> {
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.as_ref().join(name.as_ref());
+            let metadata = match fs::metadata(&candidate) {
+                Ok(meta) => meta,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
                 {
                     continue;
                 }
-                return Ok(Some(candidate));
+                Err(e) => return Err(path_error("inspect a PATH candidate", &candidate, e)),
+            };
+            if !metadata.is_file() {
+                continue;
             }
+            #[cfg(unix)]
+            if !can_execute(&candidate)
+                .map_err(|e| path_error("check execute access for", &candidate, e))?
+            {
+                continue;
+            }
+            return Ok(Some(candidate));
         }
     }
     Ok(None)
+}
+
+// A native header rejects text scripts, not compiled shims or unrelated
+// programs. Use existing CLI metadata so this also works for older Memhub
+// builds without executing a PATH candidate. This is not signature checking.
+fn has_memhub_description(path: &Path) -> io::Result<bool> {
+    const DESCRIPTION: &[u8] = b"Local-first project memory for Codex and Claude Code.";
+    let mut file = File::open(path)?;
+    let mut buf = [0; 64 * 1024];
+    let mut keep = 0;
+    loop {
+        let n = file.read(&mut buf[keep..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let end = keep + n;
+        if buf[..end]
+            .windows(DESCRIPTION.len())
+            .any(|part| part == DESCRIPTION)
+        {
+            return Ok(true);
+        }
+        keep = end.min(DESCRIPTION.len() - 1);
+        buf.copy_within(end - keep..end, 0);
+    }
 }
 
 #[cfg(unix)]
@@ -285,12 +395,7 @@ impl Scratch {
 
     pub(super) fn build(cwd: &Path) -> Result<Self> {
         let scratch = Self::create(&std::env::temp_dir(), "upgrade-build")?;
-        let status = Command::new("cargo")
-            .args(["install", "--path", ".", "--locked", "--root"])
-            .arg(scratch.0.join("install"))
-            .arg("--target-dir")
-            .arg(scratch.0.join("target"))
-            .current_dir(cwd)
+        let status = build_command(cwd, &scratch.0.join("install"))
             .status()
             .map_err(|e| build_error(format!("could not launch cargo ({e}); is it on PATH?")))?;
         if !status.success() {
@@ -310,6 +415,16 @@ impl Scratch {
     pub(super) fn binary(&self) -> PathBuf {
         self.0.join("install").join("bin").join(bin_name())
     }
+}
+
+fn build_command(cwd: &Path, install_root: &Path) -> Command {
+    let mut cmd = Command::new("cargo");
+    // For a local --path install, Cargo already uses the source's target
+    // directory (or the configured override), including its OUT_DIR cache.
+    cmd.args(["install", "--path", ".", "--locked", "--root"])
+        .arg(install_root)
+        .current_dir(cwd);
+    cmd
 }
 
 impl Drop for Scratch {
@@ -334,23 +449,50 @@ fn path_error(action: &str, path: &Path, err: io::Error) -> MemhubError {
     MemhubError::InvalidInput(format!("could not {action} {}: {err}", path.display()))
 }
 
-pub(super) fn verify_finish(cwd: &Path) -> Result<()> {
-    let fresh = std::env::var_os(BUILD_ENV).ok_or_else(|| {
-        MemhubError::InvalidInput(
-            "upgrade --finish lacks a fresh build to verify; start with the current source \
-             using `cargo run --release -- upgrade`"
-                .to_string(),
-        )
-    })?;
-    let preview = Preview::discover(cwd)?;
-    let selected = preview.target()?;
-    if file_identity(&std::env::current_exe()?)? != selected.identity {
+fn require_selection(cwd: &Path, path: &Path, resolved: &Path) -> Result<()> {
+    if path_entry(cwd)?.0.as_deref() != Some(path)
+        || path.canonicalize().as_deref().ok() != Some(resolved)
+    {
         return Err(MemhubError::InvalidInput(
-            "upgrade --finish is not running the PATH-selected executable; not migrating instances"
-                .to_string(),
+            "PATH selection or target changed; not migrating instances".to_string(),
         ));
     }
-    verify_bytes(&selected.path, Path::new(&fresh))
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct FinishHandoff {
+    path: PathBuf,
+    resolved: PathBuf,
+    sha256: String,
+}
+
+impl FinishHandoff {
+    pub(super) fn new(target: &Selected, fresh: &Path) -> Result<Self> {
+        Ok(Self {
+            path: target.path.clone(),
+            resolved: target.resolved.clone(),
+            sha256: sha256_file(fresh)?,
+        })
+    }
+
+    pub(super) fn verify(&self, cwd: &Path) -> Result<()> {
+        require_selection(cwd, &self.path, &self.resolved)?;
+        let built = std::env::current_exe()?;
+        if file_identity(&built)? == file_identity(&self.path)? {
+            return Err(MemhubError::InvalidInput(
+                "upgrade --finish must run from the private build, not the installed executable"
+                    .to_string(),
+            ));
+        }
+        if sha256_file(&built)? != self.sha256 {
+            return Err(MemhubError::InvalidInput(
+                "upgrade --finish is not running the verified fresh build; not migrating instances"
+                    .to_string(),
+            ));
+        }
+        verify_bytes(&self.path, &built)
+    }
 }
 
 fn verify_bytes(active: &Path, fresh: &Path) -> Result<()> {
@@ -375,4 +517,71 @@ fn verify_bytes(active: &Path, fresh: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_staged_install_reuses_warm_offline_out_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(
+            source.join("Cargo.toml"),
+            "[package]\nname = 'warm-upgrade-fixture'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\n",
+        ).unwrap();
+        fs::write(
+            source.join("src/main.rs"),
+            r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/asset"))); }"#,
+        )
+        .unwrap();
+        fs::write(
+            source.join("build.rs"),
+            r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                let asset = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("asset");
+                if !asset.exists() {
+                    assert!(std::env::var_os("UPGRADE_WARM_CACHE_ONLY").is_none(), "lost warm OUT_DIR");
+                    std::fs::write(asset, "cached asset").unwrap();
+                }
+            }
+            "#,
+        ).unwrap();
+        let configure = |cmd: &mut Command| {
+            cmd.current_dir(&source)
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("CARGO_HOME", dir.path().join("cargo-home"))
+                .env("CARGO_TARGET_DIR", dir.path().join("cache"))
+                .env_remove("CARGO_BUILD_TARGET")
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .env_remove("UPGRADE_WARM_CACHE_ONLY");
+        };
+        let check = |cmd: &mut Command| {
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{cmd:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let mut cargo = Command::new("cargo");
+        configure(&mut cargo);
+        check(cargo.args(["build", "--release"]));
+
+        for name in ["stage-one", "stage-two"] {
+            let install = dir.path().join(name);
+            let mut cargo = build_command(&source, &install);
+            configure(&mut cargo);
+            check(cargo.env("UPGRADE_WARM_CACHE_ONLY", "1"));
+            let installed = install.join("bin").join(format!(
+                "warm-upgrade-fixture{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            assert_eq!(check(&mut Command::new(installed)), b"cached asset");
+        }
+    }
 }

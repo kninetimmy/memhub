@@ -405,8 +405,10 @@ fn write_golden(f: &Fixture) -> String {
 /// migrate-and-verify phase alone: nothing is built or installed.
 fn finish_global_row(f: &Fixture) -> Value {
     let work = tempdir().expect("work dir");
-    let out = crate::support::upgrade_child()
-        .args(["upgrade", "--finish", "--json", "--no-gc", "--no-hooks"])
+    let args = ["upgrade", "--finish", "--json", "--no-gc", "--no-hooks"];
+    let (mut child, _active) = crate::support::upgrade_test_command(&args);
+    let out = child
+        .args(args)
         .current_dir(work.path())
         .env("HOME", f.home.path())
         .env("USERPROFILE", f.home.path())

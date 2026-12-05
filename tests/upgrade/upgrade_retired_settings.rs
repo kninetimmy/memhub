@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 
 fn memhub(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    crate::support::upgrade_child()
+    let (mut child, _active) = crate::support::upgrade_test_command(args);
+    child
         .args(args)
         .current_dir(cwd)
         .env("HOME", home)

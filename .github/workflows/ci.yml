@@ -115,7 +115,7 @@ jobs:
 
       - name: Windows upgrade on disposable executables and databases
         if: runner.os == 'Windows'
-        run: cargo test --locked --test upgrade_harness upgrade_executable::
+        run: 'cargo test --locked --test upgrade_harness upgrade_executable::'
 
       - name: Windows tests on owned disposable prune storage
         if: runner.os == 'Windows'

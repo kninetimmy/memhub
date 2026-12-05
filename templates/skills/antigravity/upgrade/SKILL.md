@@ -36,20 +36,32 @@ run's report but self-migrates on its next open anyway. Seed one
 explicitly:
 
 ```bash
-memhub upgrade --also /path/to/untouched/repo   # repeatable; also persists it
+./target/release/memhub upgrade --also /path/to/untouched/repo
 ```
+
+Repeat `--also` as needed; upgrade remembers each root.
 
 ## Usage
 
+From the current source checkout, build first and invoke the result
+directly. An older installed `memhub upgrade` runs the old workflow;
+`cargo run` can put its own output on Windows PATH. The build can warm
+the source cache; the preview does not replace binaries or migrate databases.
+
 ```bash
-memhub upgrade            # rebuild, replace the PATH executable, then migrate and verify
-memhub upgrade --dry-run  # show both paths and what would change; no writes
-memhub upgrade --json     # machine-readable instance table + skills array
-memhub upgrade --yes      # explicitly approve a PATH/Cargo mismatch
-memhub upgrade --no-skills # skip the skill-wrapper resync; binary + DB migrate still run
-memhub upgrade --no-hooks  # skip the session-start hook install (Claude Code, Codex)
-memhub upgrade --allow-self-stage # Windows + no TTY (CI/agent): permit the staged relaunch
+cargo build --release --locked
+./target/release/memhub upgrade --dry-run
+./target/release/memhub upgrade
 ```
+
+Use `./target/release/memhub.exe` on Windows, or the actual output path
+if Cargo's target directory or target triple is configured differently.
+Review the preview before running the real upgrade.
+
+Add `--json` for the machine-readable instance table and skills array,
+`--no-skills` to skip wrapper resync, or `--no-hooks` to skip the
+Claude Code and Codex hook install. Only add `--yes` with explicit
+approval to replace a differing PATH executable.
 
 Show the user `--dry-run` first if there is any doubt about what will
 change.
@@ -58,15 +70,19 @@ change.
 
 Before #491, upgrade installed into Cargo's bin, then offered to symlink
 a `~/.local/bin/memhub` shadow there (a Windows copy if symlinking failed).
-Declining printed `ln -sf` guidance but did not stop migration.
+An already-linked path was left alone; declining printed `ln -sf` guidance
+but did not stop migration. Now the preview gates replacement and migration.
 
 1. **Preview:** compare the PATH entry and Cargo destination by file
    identity. A different or missing Cargo copy requires confirmation
    (`--yes` unattended); refusal changes neither executable nor databases.
-   A launcher is never replaced, even with `--yes`.
-2. **Build and replace:** build into scratch space and stage the binary
-   beside the resolved PATH target. A failed replacement leaves the old
-   binary in place. No distinct Cargo copy or symlink is rewritten.
+   A script or an ambiguous Windows command selection blocks upgrade,
+   even with `--yes`. Check that your shell runs the selected Memhub;
+   this check cannot certify that a compiled executable is not a shim.
+2. **Build and replace:** use Cargo's normal build cache and a disposable
+   install root. Stage the binary beside the resolved PATH target. A
+   failed replacement leaves the old binary in place. No distinct
+   Cargo copy or symlink is rewritten.
 3. **Skill-wrapper resync:** refreshes existing Claude commands, Codex
    skills, OpenCode skills and commands, plus Antigravity skills at
    `~/.gemini/config/skills/`. Antigravity is installed only when its
@@ -78,8 +94,9 @@ Declining printed `ln -sf` guidance but did not stop migration.
    unchanged since memhub installed them. Customized/unowned files and
    obsolete wrappers are left in place and reported. A partial copy is
    a best-effort warning. `--no-skills` skips this step.
-4. Re-execs the PATH binary after verifying its bytes against the fresh
-   build. The migration process checks again before opening any DB.
+4. Runs migrations from the private fresh build after verifying the PATH
+   executable. The child checks the PATH selection and bytes again
+   before opening any DB.
 5. Per instance: open (auto-migrates) → compare schema → tiny FTS
    recall smoke → table row.
 6. **Session-start hook:** `memhub upgrade` installs the session-start
@@ -140,7 +157,7 @@ the destination, close it and retry; no migration ran. Interactive
 staging still needs the completion result, not an assumed success from
 the launcher.
 
-After a staged handoff, run `memhub upgrade --verify-last` (or add
+After a staged handoff, run the built executable with `upgrade --verify-last` (or add
 `--json`) to inspect the durable result: exit 0 means success, exit 1
 means failure or no completion record, and exit 3 means pending. Check
 that the recorded launch/result belongs to this invocation. Report a
