@@ -288,7 +288,7 @@ fn upgrade_env(cmd: &mut Command, home: &Path) {
 }
 
 fn upgrade(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_memhub"));
+    let mut cmd = crate::support::upgrade_child();
     cmd.arg("upgrade").args(args).current_dir(cwd);
     upgrade_env(&mut cmd, home);
     let out = cmd.output().expect("spawn upgrade");

@@ -142,21 +142,18 @@ pub enum TopLevelCommand {
         #[command(subcommand)]
         command: GlobalCommand,
     },
-    /// Rebuild + install memhub and bring every memhub instance on this
-    /// machine (each known repo DB + the global store) to head, with a
-    /// one-time fix for the `~/.local/bin` PATH shadow. Run from the
-    /// memhub source repo.
+    /// Rebuild and replace the memhub executable on PATH, then migrate
+    /// each known repo DB and the global store. Run from the source repo.
     Upgrade {
         /// Also include (and remember) this repo root even if memhub has
         /// never opened it. Repeatable. The registry bootstrap hatch.
         #[arg(long, value_name = "PATH")]
         also: Vec<PathBuf>,
-        /// Report what would happen — no install, no symlink change, no
+        /// Report what would happen - no executable replacement or
         /// migration.
         #[arg(long)]
         dry_run: bool,
-        /// Assume "yes" to the prompt before replacing a non-symlink
-        /// `~/.local/bin/memhub` shadow.
+        /// Approve replacing the PATH executable when it differs from Cargo's.
         #[arg(long)]
         yes: bool,
         /// Skip resyncing installed agent skill wrappers

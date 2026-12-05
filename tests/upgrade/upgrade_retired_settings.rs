@@ -8,13 +8,13 @@
 //! fts mode so upgrade loads no embedding model.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 
 fn memhub(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_memhub"))
+    crate::support::upgrade_child()
         .args(args)
         .current_dir(cwd)
         .env("HOME", home)

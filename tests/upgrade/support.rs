@@ -85,7 +85,21 @@
 //! however deep into this closure the *child's own* execution goes.
 use std::env;
 use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Existing phase-only tests don't build or install anything. Use Cargo's
+/// test binary as both the PATH executable and the trusted build fixture.
+pub fn upgrade_child() -> Command {
+    let binary = Path::new(env!("CARGO_BIN_EXE_memhub"));
+    let mut child = Command::new(binary);
+    child
+        .env("PATH", binary.parent().unwrap())
+        .env("PATHEXT", ".exe")
+        .env("MEMHUB_UPGRADE_FRESH_BUILD", binary);
+    child
+}
 
 static ENV_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
 

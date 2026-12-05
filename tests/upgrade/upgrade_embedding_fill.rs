@@ -9,14 +9,14 @@
 //! reached (same pattern as `global_read_no_migrate.rs`).
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use rusqlite::Connection;
 use serde_json::Value;
 use tempfile::{Builder, TempDir, tempdir};
 
 fn memhub(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_memhub"))
+    crate::support::upgrade_child()
         .args(args)
         .current_dir(cwd)
         .env("HOME", home)

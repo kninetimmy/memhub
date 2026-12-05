@@ -34,6 +34,9 @@ mod upgrade_audit_nag;
 mod upgrade_degrade;
 #[path = "upgrade/upgrade_embedding_fill.rs"]
 mod upgrade_embedding_fill;
+#[cfg(windows)]
+#[path = "upgrade/upgrade_executable.rs"]
+mod upgrade_executable;
 #[path = "upgrade/upgrade_manifest.rs"]
 mod upgrade_manifest;
 #[path = "upgrade/upgrade_prune.rs"]

@@ -1803,27 +1803,54 @@ recall.
 
 ## Machine-wide upgrade
 
-`memhub upgrade` (decision 96; resolves task 48, subsumes the
-recurring stale-PATH-binary problem) is the one dependable command to
-bring **every** memhub install on a machine to a coherent state after
-a code change — the binary on PATH, each known repo DB, the global
-store, and the installed agent skill wrappers — not just whichever
-repo you rebuilt from. Run it **from the memhub source repo**; it
-errors elsewhere.
+`memhub upgrade` (decision 96; resolves task 48) updates the binary on
+PATH, each known repo DB, the global store and installed agent skill
+wrappers, not just the repo you rebuilt from. Run it **from the memhub
+source repo**; it errors elsewhere.
 
-Flow: `cargo install --path . --force --locked` → one-time, order-independent
-PATH-shadow fix (a regular-file `~/.local/bin/memhub` shadowing
-`~/.cargo/bin/memhub` is replaced **once** with a symlink so future
-installs always take effect; already-a-symlink is an idempotent no-op;
-a non-symlink shadow is replaced only after a y/N confirm or `--yes`,
-otherwise the manual `ln -sf` is printed) → installed-skill resync
-(decision 97; below) → **re-exec the freshly installed binary** for the
-migrate+verify pass so migrations run under new code → session-start
-hook install (below; run by that re-exec'd binary) → per-instance
+Before #491, `cargo install --path . --force --locked` installed into Cargo's
+real bin first. A one-time PATH-shadow fix offered to turn a copied
+`~/.local/bin/memhub` into a symlink to Cargo's bin. A decline printed
+`ln -sf`, and a failed fix was only a warning; the Cargo copy ran
+migrations either way. On Windows a locked install destination was
+renamed aside before building, with a restore attempt if Cargo failed.
+
+Now the preview shows the first `memhub` found on PATH and Cargo's
+destination, compared by filesystem identity (including hard links).
+`--dry-run` previews without writes. When the paths name different files,
+or Cargo's copy is absent, the user must confirm replacing the PATH
+executable or supply `--yes`; refusal happens before building or migrating.
+This rule applies to **every** PATH/Cargo mismatch, not just
+`~/.local/bin/memhub`. Missing PATH entries and launcher scripts block
+upgrade even with `--yes`. Shell aliases and functions are not PATH entries.
+Custom Cargo install roots are still refused rather than guessing.
+
+Cargo builds with the lockfile into an isolated install root and build
+directory, not into the source tree's usual build cache. The build is
+staged beside the resolved PATH target, then
+renamed over it in one operation: a failed replacement leaves the original
+in place. Existing symlinks are kept; replacing a hard-linked entry does
+not update its other names. A distinct Cargo copy is neither created nor
+updated, and upgrade no longer rewrites Cargo's installed-package
+metadata. On Windows, `--allow-self-stage` still permits unattended
+self-relaunch (exit 3, result pending); it is not mismatch approval.
+Close hosts holding a lock if replacement fails; upgrade no longer moves
+locked images aside. Legacy `.old-*` leftovers still get a best-effort sweep.
+
+After byte verification, installed-skill resync (decision 97; below) and GC
+still run best-effort. Upgrade re-execs the verified PATH binary, which
+checks its identity and bytes against the fresh build before every
+`--finish` migration pass, including direct or legacy invocations (without
+that handoff it refuses). This applies to every upgrade finish pass, not
+to ordinary DB opens or other commands. To start this workflow from an
+older binary, invoke `cargo run --release -- upgrade` from the current
+source. The migrate+verify pass installs the session-start hook (below)
+and prints a per-instance
 `ready/migrated/skipped/ERROR` table plus a per-agent skills line and a
 per-file hooks line (`--json` carries `skills` and `hooks` arrays).
-`--dry-run` reports the plan (including would-sync skill counts and
-would-add hook entries) and changes nothing. Before issue #286 the flow
+Restart running hosts and memhub servers after a successful upgrade.
+The preview still includes would-sync skill counts and would-add hook entries.
+Before issue #286 the flow
 wrote no agent-CLI config file at all; it now merges one hook entry into
 `~/.claude/settings.json` and `~/.codex/hooks.json` (MCP registration is
 still manual). `memhub doctor` reads agent-CLI config and reports whether
@@ -1979,8 +2006,8 @@ machine-local and **not** exported by `memhub export`. Skill resync
 likewise preserves the existing legacy-host rule: it
 never creates `~/.claude/commands`, `~/.codex/skills`,
 `~/.config/opencode/skills`, or `~/.config/opencode/commands`, and a
-non-directory at that path is a clean skip, not a clobber (mirrors the
-PATH-shadow and global-store "only act on what exists" rule). The
+non-directory at that path is a clean skip, not a clobber (as before,
+only existing global-store targets are acted on). The
 Antigravity setup-marker exception above permits its missing shared skill
 directory to be created, but never creates the CLI setup directory. The
 session-start hook install follows the same rule at the directory level:
