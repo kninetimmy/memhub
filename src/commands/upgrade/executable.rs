@@ -265,7 +265,8 @@ fn path_entry(cwd: &Path) -> Result<(Option<PathBuf>, Option<WindowsCandidates>)
         // named search: it can still select a .ps1 later on PATH.
         if cmd_names.is_empty() {
             return Err(MemhubError::InvalidInput(
-                "cannot resolve Windows command selection: set PATHEXT to an explicit extension +                 list (for example .COM;.EXE;.BAT;.CMD) and retry"
+                "cannot resolve Windows command selection: set PATHEXT to an explicit extension \
+                 list (for example .COM;.EXE;.BAT;.CMD) and retry"
                     .to_string(),
             ));
         }

@@ -1873,6 +1873,8 @@ real bin, even for a target the host could not run. Now upgrade runs
 `--version` from the private build before replacing anything. It never
 launches a PATH candidate to identify it. If the host cannot run the private
 build, upgrade leaves the original executable in place and does not migrate.
+On Unix with a `noexec` temp filesystem, set `TMPDIR` to a private, writable
+directory on a filesystem that allows execution and retry.
 The build is staged beside the resolved PATH target, then renamed over
 it in one operation: a failed replacement also leaves the original
 in place. Existing symlinks are kept; replacing a hard-linked entry does
@@ -1888,21 +1890,32 @@ requires and rechecks the parent's approved preview before building.
 This restriction is specific to `upgrade --staged`, not other subcommands.
 Close hosts holding a lock if replacement fails; upgrade no longer moves
 locked images aside. The Windows sweeps of legacy `.old-*` install leftovers
-and stale temporary staging shims used to run in preflight. Both are still
-best-effort, but now run only after verified replacement, so a refusal
-does not remove either. The old sweeps could reclaim a backing file that
-matched their cleanup rules, including the target of a distinct Cargo
-symlink. Now both sweeps preserve the active executable, the Cargo
-destination, and any candidate whose file identity cannot be confirmed as
-distinct from both. Unreferenced leftovers remain eligible for removal.
+and stale temporary staging shims used to run before the build. The
+direct temp sweep ran at startup even on `--dry-run`. Both sweeps are
+still best-effort, but now run only after verified replacement, so
+preview and refusal do not remove either. The old sweeps could reclaim
+a backing file that matched their cleanup rules, including the target of
+a distinct Cargo symlink. Now both sweeps preserve the active executable,
+the Cargo destination, and any candidate whose file identity cannot be
+confirmed as distinct from both. That includes intermediate links whose
+names match the sweep and whose targets resolve to either executable.
+Unreferenced leftovers remain eligible for removal.
 
 After byte verification, installed-skill resync (decision 97; below) and GC
-still run best-effort. Previously, the upgrade GC guard only checked the
-active executable. Now both the real and human dry-run reports skip
-upgrade's optional GC when it could reclaim either installation or cannot
-verify its identity. Standalone GC is unchanged. Upgrade launches the
-private Cargo artifact, not the installed name, and sends the checked
-PATH selection and build digest through a private pipe. Every
+still run best-effort. Before #491, optional GC ran unless `--no-gc` was
+set, with no check on executable location or identity. Its temp sweep
+repeated the Windows preflight sweep. Now optional GC handles build
+artifacts and backup retention, not temp shims, in both the real run and
+the human dry-run report. Both skip optional GC with `--no-gc`, when
+either installation's named or resolved path matches a cleanup location,
+or when an existing installation's identity cannot be verified. On
+Windows, upgrade retains its own guarded temp sweep even with `--no-gc`.
+On Unix, the temp sweep runs only when optional GC runs, now with the
+same identity protection. Standalone GC still sweeps old temp shims
+without the upgrade-specific guard.
+
+Upgrade launches the private Cargo artifact, not the installed name, and
+sends the checked PATH selection and build digest through a private pipe. Every
 `--finish` pass verifies the build and the installed bytes, then rechecks
 the PATH selection and the identity of the file it read immediately before
 database work. This is not an atomic check across shells or processes.
@@ -2259,10 +2272,13 @@ Third-party dependency rlibs carry one hash, never balloon, and are
 structurally never considered; `incremental/` is left alone (deleting
 it only slows the next build). Worst case of pruning a superseded hash
 is one rebuilt test binary — Cargo recovers, the current set is never
-touched, so it cannot corrupt a tree. Runs **automatically inside
-`memhub upgrade`** (best-effort, never fatal — same posture as the
-skill/registry writes; `--no-gc` skips it, `--dry-run` reports it) and
-standalone as `memhub gc [--dry-run] [--json]`. Pure `std::fs`,
+touched, so it cannot corrupt a tree. Before #491, automatic GC inside
+`memhub upgrade` ran unless `--no-gc` was set and also swept temp shims.
+Upgrade still runs optional build-artifact and backup GC best-effort
+(never fatal, like skill and registry writes), subject to the
+[cleanup check above](#machine-wide-upgrade); human `--dry-run` reports that
+same scope without deletion. Standalone `memhub gc [--dry-run] [--json]`
+still includes its own temp sweep. Pure `std::fs`,
 OS-agnostic (macOS + Windows). Intentionally not a skill — ops
 housekeeping like `upgrade` itself, surfaced via the CLI and the
 upgrade flow.

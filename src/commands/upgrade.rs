@@ -503,7 +503,12 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Previ
     if let Some(reason) = gc_skip_reason(cwd, args, preview) {
         println!("==> target gc: skipped ({reason})");
     } else {
-        match crate::commands::gc::run(cwd, false) {
+        // On Unix the temp sweep was only part of optional GC. On Windows
+        // the guarded sweep already ran above, even when --no-gc is set.
+        if !cfg!(windows) {
+            sweep_stale_staging(&target.resolved, &preview.cargo_bin);
+        }
+        match crate::commands::gc::run_for_upgrade(cwd, false) {
             Ok(out) => println!("==> target gc: {}", out.summary()),
             Err(e) => println!("==> target gc: skipped ({e})"),
         }
@@ -1488,7 +1493,7 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview)
     if let Some(reason) = gc_skip_reason(cwd, args, preview) {
         println!("  target gc:    skipped ({reason})");
     } else {
-        match crate::commands::gc::run(cwd, true) {
+        match crate::commands::gc::run_for_upgrade(cwd, true) {
             Ok(out) => println!("  target gc:    {}", out.summary()),
             Err(e) => println!("  target gc:    skipped ({e})"),
         }
@@ -2570,7 +2575,7 @@ impl AuditNag {
 /// Best-effort: any `Err` from the audit (e.g. `.memhub` not
 /// discoverable from `cwd`, config unreadable) becomes
 /// `AuditNagStatus::Warn` rather than propagating — same "never fatal"
-/// posture as `sync_skills` / `crate::commands::gc::run` above. Always
+/// posture as `sync_skills` / `crate::commands::gc::run_for_upgrade` above. Always
 /// calls with `strict = false`; the exit-code escalation `--strict`
 /// provides is irrelevant here, only `findings` is read.
 pub fn check_audit_md(cwd: &Path) -> AuditNag {

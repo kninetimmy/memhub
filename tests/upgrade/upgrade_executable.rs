@@ -421,6 +421,111 @@ fn upgrade_preserves_distinct_cargo_alias_in_cleanup_locations() {
 }
 
 #[test]
+fn upgrade_preserves_intermediate_staging_links_with_default_gc() {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let f = Fixture::new();
+    f.prepare_db();
+    f.stub_cargo();
+
+    let portable_target = f.scratch.path().join("portable-real.exe");
+    let cargo_target = f.scratch.path().join("cargo-real.exe");
+    let portable_link = f.scratch.path().join("memhub-upgrade-portable.exe");
+    let cargo_link = f.scratch.path().join("memhub-upgrade-cargo.exe");
+    let chains = [
+        (&f.portable, &portable_link, &portable_target),
+        (&f.cargo, &cargo_link, &cargo_target),
+    ];
+    for (entry, link, target) in chains {
+        copy_prior_build(target);
+        symlink_file(target, link).unwrap();
+        symlink_file(link, entry).unwrap();
+        // Age the link itself, not the ordinary executable it points to.
+        File::options()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(link)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    let old = fs::read(&f.portable).unwrap();
+    let fresh = fs::read(BUILT).unwrap();
+    let run = |path: &Path| f.command(path).arg("--version").output();
+    let check_links = || {
+        for (entry, link, target) in chains {
+            assert_eq!(fs::read_link(entry).unwrap(), *link);
+            assert_eq!(fs::read_link(link).unwrap(), *target);
+        }
+    };
+    check_links();
+    assert_ok(run(&f.portable).unwrap());
+    assert_ok(run(&f.cargo).unwrap());
+    assert!(old != fresh);
+    assert!(fs::read(&f.cargo).unwrap() == old);
+    assert!(!f.migrated());
+    eprintln!("before: both link chains intact and runnable with prior bytes; ledger entry absent");
+
+    let stale_shim = f.scratch.path().join("memhub-upgrade-unreferenced.exe");
+    let deps = f.source.join("target/debug/deps");
+    fs::create_dir_all(&deps).unwrap();
+    let stale_build = deps.join("memhub-aaaaaaaa.exe");
+    let current_build = deps.join("memhub-bbbbbbbb.exe");
+    for stale in [&stale_shim, &stale_build] {
+        fs::write(stale, b"old").unwrap();
+        File::options()
+            .write(true)
+            .open(stale)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    fs::write(&current_build, b"current").unwrap();
+    let upgrade = || {
+        let mut cmd = f.command(BUILT);
+        cmd.args(["upgrade", "--no-hooks", "--no-skills", "--no-prune-scan"]);
+        cmd
+    };
+    let preview = assert_ok(upgrade().arg("--dry-run").output().unwrap());
+    let preview_gc = preview
+        .lines()
+        .find(|line| line.contains("target gc:"))
+        .unwrap();
+    eprintln!("dry run: {}", preview_gc.trim());
+    check_links();
+    assert!(stale_build.is_file() && stale_shim.is_file());
+    assert!(fs::read(&f.portable).unwrap() == old && !f.migrated());
+
+    let out = upgrade().arg("--yes").output().unwrap();
+    let real_gc = String::from_utf8_lossy(&out.stdout);
+    let real_gc = real_gc
+        .lines()
+        .find(|line| line.contains("target gc:"))
+        .unwrap();
+    let intermediate_links = [portable_link.is_symlink(), cargo_link.is_symlink()];
+    let runnable = [
+        run(&f.portable).is_ok_and(|out| out.status.success()),
+        run(&f.cargo).is_ok_and(|out| out.status.success()),
+    ];
+    let fresh_portable = fs::read(&portable_target).unwrap() == fresh;
+    let unchanged_cargo = fs::read(&cargo_target).unwrap() == old;
+    let migrated = f.migrated();
+    eprintln!(
+        "real: {real_gc}; exit={:?}; intermediate links={intermediate_links:?}; \
+         runnable={runnable:?}; portable target fresh={fresh_portable}; \
+         Cargo target unchanged={unchanged_cargo}; ledger entry present={migrated}",
+        out.status.code()
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(preview_gc.contains("1 stale artifact group(s): would free 3 B (1 files, 0 dirs)"));
+    assert!(real_gc.contains("1 stale artifact group(s): freed 3 B (1 files, 0 dirs)"));
+    check_links();
+    assert_eq!(runnable, [true, true]);
+    assert!(fresh_portable && unchanged_cargo);
+    assert!(migrated);
+    assert!(!stale_shim.exists() && !stale_build.exists() && current_build.is_file());
+}
+
+#[test]
 fn upgrade_refuses_unlaunchable_fresh_build_before_replacement() {
     let f = Fixture::new();
     f.prepare_db();

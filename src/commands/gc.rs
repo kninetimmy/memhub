@@ -31,9 +31,9 @@
 //!   `target/<profile>/examples/` hash-suffixed byproducts are always
 //!   swept, no opt-in required.
 //! * **U3** — abandoned upgrade-staging shims (`memhub-upgrade-*.exe`)
-//!   older than an hour are still swept from the OS temp dir on every
-//!   GC run. Upgrade's own sweep used to run at startup; now it runs
-//!   only after verifying that the PATH executable was replaced.
+//!   older than an hour used to be swept on every GC run, including
+//!   optional GC inside upgrade. Standalone GC still sweeps them.
+//!   Upgrade now handles this separately after verifying replacement.
 //! * **U5(a)** (decision Q12) — superseded `incremental/memhub-*`
 //!   session dirs are pruned only when `[gc]
 //!   prune_superseded_incremental` is set. Off by default: reversing a
@@ -618,14 +618,12 @@ fn prune_incremental(profile: &str, incremental: &Path, dry_run: bool, out: &mut
 /// leak the July review measured. Before U3, only the *next*
 /// `memhub upgrade` swept these shims at startup, via
 /// `upgrade::sweep_stale_staging`. GC now has its own sweep with
-/// `dry_run` support (report, don't delete). Since #491, upgrade's
-/// separate best-effort sweep runs only after verifying the replacement
-/// and protects both the active and Cargo executables.
-/// Upgrade skips its optional GC call if GC could reclaim either one;
-/// standalone GC still behaves as before. `temp_dir` is an explicit
-/// parameter (rather than reading `std::env::temp_dir()` internally)
-/// so tests exercise this against a fixture directory instead of the
-/// real, process-global OS temp dir.
+/// `dry_run` support (report, don't delete). Before #491, upgrade ran
+/// optional GC unless `--no-gc` was set, repeating the Windows preflight
+/// sweep. Now only standalone GC takes this path. Upgrade sweeps temp
+/// once after verifying replacement, protecting both installations,
+/// including links that resolve to either executable. Tests supply a
+/// fixture `temp_dir` instead of using the process-global OS temp dir.
 fn sweep_stale_staging(temp_dir: &Path, dry_run: bool, out: &mut GcOutcome) {
     let Ok(rd) = fs::read_dir(temp_dir) else {
         return;
@@ -816,17 +814,28 @@ pub fn run(start: &Path, dry_run: bool) -> Result<GcOutcome> {
 /// (direct `memhub gc`, and the auto-gc inside `memhub upgrade`)
 /// without either caller needing to re-read config itself.
 pub fn run_with_options(start: &Path, options: GcOptions) -> Result<GcOutcome> {
-    run_with_options_in_temp(start, options, &std::env::temp_dir())
+    run_with_options_in_temp(start, options, Some(&std::env::temp_dir()))
 }
 
-/// Same as `run_with_options`, with the staging-sweep temp directory
-/// (U3) parameterized out for tests, which substitute a fixture dir so
-/// they never touch the real, process-global `%TEMP%`/`$TMPDIR` —
-/// shared with any real in-flight `memhub upgrade` on the machine.
+/// Upgrade owns the guarded staging sweep. Its optional GC (including
+/// dry-run reporting) must not repeat the unguarded standalone sweep.
+pub(super) fn run_for_upgrade(start: &Path, dry_run: bool) -> Result<GcOutcome> {
+    run_with_options_in_temp(
+        start,
+        GcOptions {
+            dry_run,
+            ..GcOptions::default()
+        },
+        None,
+    )
+}
+
+/// Tests substitute a fixture directory for the process-global
+/// `%TEMP%`/`$TMPDIR`.
 fn run_with_options_in_temp(
     start: &Path,
     mut options: GcOptions,
-    temp_dir: &Path,
+    staging_temp_dir: Option<&Path>,
 ) -> Result<GcOutcome> {
     let root = find_repo_root(start)?;
 
@@ -896,8 +905,10 @@ fn run_with_options_in_temp(
         }
     }
 
-    // U3: sweep abandoned upgrade-staging shims — always on.
-    sweep_stale_staging(temp_dir, options.dry_run, &mut out);
+    // U3: standalone staging sweep.
+    if let Some(dir) = staging_temp_dir {
+        sweep_stale_staging(dir, options.dry_run, &mut out);
+    }
 
     // U8: backups retention — report-only unless delete_stale_backups.
     backups_retention(
@@ -964,7 +975,7 @@ mod tests {
     /// Same as `run_with_options`, hermetic — see `run_hermetic`.
     fn run_with_options_hermetic(start: &Path, options: GcOptions) -> Result<GcOutcome> {
         let scratch_temp = tempfile::tempdir().unwrap();
-        run_with_options_in_temp(start, options, scratch_temp.path())
+        run_with_options_in_temp(start, options, Some(scratch_temp.path()))
     }
 
     #[test]
@@ -1141,7 +1152,7 @@ mod tests {
         touch(&unrelated, 500);
         set_mtime(&unrelated, SystemTime::now() - Duration::from_secs(7200));
 
-        let out = run_with_options_in_temp(root, GcOptions::default(), temp.path()).unwrap();
+        let out = run_with_options_in_temp(root, GcOptions::default(), Some(temp.path())).unwrap();
 
         assert!(!old_shim.exists(), "old shim should be swept");
         assert!(fresh_shim.exists(), "fresh shim should survive");
@@ -1165,7 +1176,7 @@ mod tests {
                 dry_run: true,
                 ..GcOptions::default()
             },
-            temp.path(),
+            Some(temp.path()),
         )
         .unwrap();
 
@@ -1191,8 +1202,8 @@ mod tests {
         let scratch_temp = tempfile::tempdir().unwrap();
 
         // Default: both memhub sessions survive untouched.
-        let out =
-            run_with_options_in_temp(root, GcOptions::default(), scratch_temp.path()).unwrap();
+        let out = run_with_options_in_temp(root, GcOptions::default(), Some(scratch_temp.path()))
+            .unwrap();
         assert!(incremental.join("memhub-oldsession1").exists());
         assert!(incremental.join("memhub-newsession2").exists());
         assert_eq!(out.groups_pruned, 0);
@@ -1204,7 +1215,7 @@ mod tests {
                 prune_superseded_incremental: true,
                 ..GcOptions::default()
             },
-            scratch_temp.path(),
+            Some(scratch_temp.path()),
         )
         .unwrap();
         assert!(!incremental.join("memhub-oldsession1").exists());
