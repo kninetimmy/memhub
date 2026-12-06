@@ -29,7 +29,7 @@ use crate::retrieval::util::sha256_hex;
 
 pub(super) mod path;
 mod relocation;
-pub(super) use relocation::{LEGACY_MOVE_HINT, possible_move};
+pub(super) use relocation::{LEGACY_MOVE_HINT, MoveEvidence};
 pub use relocation::{RepairReport, repair_paths};
 
 /// Largest chunk body (in chars) before a section is soft-split on
@@ -263,30 +263,31 @@ pub fn add(start: &Path, file: &Path, title: Option<&str>, actor: &str) -> Resul
     let absolute = canonical
         .to_str()
         .ok_or_else(|| crate::MemhubError::InvalidInput("document path is not UTF-8".into()))?;
-    let key = if canonical.starts_with(&root) {
-        path::repo_key(&root, &canonical).ok_or_else(|| {
-            crate::MemhubError::InvalidInput("document path is not portable".into())
-        })?
-    } else {
-        absolute.to_owned()
-    };
+    let portable = path::repo_key(&root, &canonical);
     let mode = ctx.config.retrieval.mode;
     let tx = ctx.conn.transaction()?;
-    let (selected, stored_key) = match find_doc_path(&tx, [&key, absolute, absolute])? {
-        // An existing absolute key still identifies the same row. A normal
-        // refresh does not change it, even if the file is inside the repo.
-        Some((id, path)) => (Some(id), path),
-        None => {
-            if key != absolute
-                && let Some(id) = relocation::blocked_add(&tx, &root, &key)?
-            {
-                return Err(crate::MemhubError::InvalidInput(format!(
-                    "document #{id}: {LEGACY_MOVE_HINT}"
-                )));
+    let (selected, stored_key) =
+        match find_doc_path(&tx, [portable.as_deref(), Some(absolute), None])? {
+            // An existing absolute key still identifies the same row. A normal
+            // refresh does not change it, even if the file is inside the repo.
+            Some((id, path)) => (Some(id), path),
+            None => {
+                let key = if canonical.starts_with(&root) {
+                    let key = portable.ok_or_else(|| {
+                        crate::MemhubError::InvalidInput("document path is not portable".into())
+                    })?;
+                    if let Some(id) = MoveEvidence::inspect(&tx, &root, &[])?.blocked_add(&key) {
+                        return Err(crate::MemhubError::InvalidInput(format!(
+                            "document #{id}: {LEGACY_MOVE_HINT}"
+                        )));
+                    }
+                    key
+                } else {
+                    absolute.to_owned()
+                };
+                (None, key)
             }
-            (None, key)
-        }
-    };
+        };
     let doc = prepare_snapshot(content, &canonical, stored_key, title);
     let r = ingest_in_tx(&tx, &doc, actor, mode, selected)?;
     tx.commit()?;
@@ -443,7 +444,7 @@ fn read_global(start: &Path) -> Result<Option<db::ProjectContext>> {
     }
 }
 
-fn find_doc_path(conn: &Connection, keys: [&str; 3]) -> Result<Option<(i64, String)>> {
+fn find_doc_path(conn: &Connection, keys: [Option<&str>; 3]) -> Result<Option<(i64, String)>> {
     let mut stmt = conn
         .prepare("SELECT id, path FROM documents WHERE project_id = 1 AND path IN (?1, ?2, ?3)")?;
     let mut rows = stmt.query(keys)?;
@@ -459,7 +460,8 @@ fn find_doc_path(conn: &Connection, keys: [&str; 3]) -> Result<Option<(i64, Stri
     Ok(result)
 }
 
-/// Resolve an ID first, then a stored key or a path from the caller's directory.
+/// Resolve an ID first, then a path from the caller's directory. An exact
+/// absolute key also identifies a snapshot whose source is no longer present.
 pub(super) fn resolve_doc_id(
     conn: &Connection,
     start: &Path,
@@ -476,22 +478,28 @@ pub(super) fn resolve_doc_id(
             return Ok(found);
         }
     }
-    let supplied = start.join(ident);
-    let canonical = fs::canonicalize(&supplied).ok();
+    let argument = Path::new(ident);
+    let canonical = fs::canonicalize(start.join(argument));
     let portable = root
         .map(fs::canonicalize)
         .transpose()?
         .and_then(|root| match &canonical {
-            Some(path) => path::repo_key(&root, path),
-            None => path::relative_key(path::native_suffix(&supplied, &root)?),
+            Ok(path) => path::repo_key(&root, path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let supplied = fs::canonicalize(start).ok()?.join(argument);
+                path::relative_key(path::native_suffix(&supplied, &root)?)
+            }
+            Err(_) => None,
         });
-    let canonical = canonical.as_ref().map(|path| path.to_string_lossy());
+    let canonical = canonical.as_ref().ok().map(|path| path.to_string_lossy());
+    // Looking up a relative string verbatim could select a different file
+    // at the checkout root when invoked from a subdirectory.
     Ok(find_doc_path(
         conn,
         [
-            ident,
-            canonical.as_deref().unwrap_or(ident),
-            portable.as_deref().unwrap_or(ident),
+            (root.is_none() || argument.is_absolute()).then_some(ident),
+            canonical.as_deref(),
+            portable.as_deref(),
         ],
     )?
     .map(|(id, _)| id))

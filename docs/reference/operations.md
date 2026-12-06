@@ -1280,19 +1280,20 @@ content replaces every chunk and refreshes embeddings/FTS.
 used canonical absolute source paths as row keys, even inside the checkout.
 Now new repo-owned sources are stored relative to the checkout with `/`
 separators. Direct external sources and all machine-global docs still use
-absolute keys. `doc ls` and `doc show` report the stored key. `show`, `rm`,
-`archive` and `unarchive` accept an ID, stored key or matching filesystem path.
-`doc add` still interprets a relative argument from the caller's directory,
-not from the repo root. A reachable legacy absolute key still refreshes
-in place; ordinary ingestion does not rewrite it. CLI ingestion still
+absolute keys. `doc ls` and `doc show` report the stored key. As before,
+`show`, `rm`, `archive`, `unarchive` and `doc add` interpret relative arguments
+from the caller's directory. Use a stored relative key from the checkout
+root, or use a document ID for lookup from any subdirectory. A reachable
+legacy absolute key still refreshes in place, even if its name is not
+portable; ordinary ingestion does not rewrite it. CLI ingestion still
 accepts external files; all calls to MCP `doc_add` must satisfy its existing
 root/allowlist and deny-list checks. Those are MCP ingestion restrictions, not
 restrictions on every CLI doc action.
 
 `memhub doc repair-paths` previews path-only changes for missing legacy
 absolute sources, including archived rows. It infers a previous root only
-when exact same-suffix paths below a single vanished root match stored
-snapshot hashes. Use an absolute `--previous-root "<path>"` if you know
+when exact same-suffix paths matching stored snapshot hashes point to
+a single root. Use an absolute `--previous-root "<path>"` if you know
 the old root or inference cannot select one. Legacy keys and the supplied
 root must use this platform's native absolute path syntax. The preview
 shows the old path and proposed checkout-relative key, and marks edited files.
@@ -1304,9 +1305,12 @@ updates `documents.path` and logs each relink; document metadata, archive
 state, hashes, chunk IDs and text, FTS entries and embeddings are untouched.
 Use normal re-ingest separately to refresh an edited file. Repair requires
 the current schema and a direct, unshared local database and sidecars; it
-does not migrate or automatically repair anything. `doctor` reports active
-checkout-relative and absolute sources, including unavailable paths and
-possible moves.
+does not migrate or automatically repair anything. Before path repair,
+`doctor` did not check document sources, so an unavailable source alone
+did not change its exit status. Now `doctor` reports active checkout-relative
+and absolute sources, including unavailable paths and possible moves.
+An unavailable source is a warning: it does not fail plain `doctor` on
+its own, but it makes `doctor --strict` exit 1.
 
 Before document archiving, all ingested chunks could be searched and counted
 as available, and re-ingesting any known path followed the unchanged/changed
@@ -1333,11 +1337,16 @@ applies to both CLI and MCP ingestion, not just the prune hint.
 
 Before checkout-relative paths, a missing absolute path could be offered for
 archive even if the source had moved with the repo; `doc add` at the new
-path could create a second row. Now an exact same-suffix candidate from a
-vanished directory can withhold that archive offer or block duplicate
-ingestion, even for edited files. That is a warning, not proof of a move:
-neither command relinks a row. Inspect `doc repair-paths` and confirm only
-if the old root and proposed destinations are correct.
+path could create a second row. Now the commands share the same evidence:
+an exact suffix with matching directory structure, matching snapshot content,
+or a former root corroborated by another snapshot. The old file must be
+missing, but its parent directories need not be. A matching basename alone
+does not count. Credible evidence withholds the archive offer or blocks
+duplicate ingestion, but neither command relinks a row. Even an explicitly
+supplied previous root does not override a competing credible claim.
+Inspect `doc repair-paths` and confirm only if the old root and proposed
+destinations are correct. If a lone top-level document also changed content,
+there may be no evidence of a move without a known previous root.
 
 **Stale facts in review and wrap-up.** Before prune review, `memhub review
 stale` suggested `memhub fact verify` for facts past the horizon that
@@ -2508,8 +2517,11 @@ and approved groups and supported storage.
 
 The agent passes one typed request at a time in a disposable JSON file in
 `.memhub/`, using its file tool; scan text, paths, and replacement text are
-not shell arguments. The CLI verifies the selected local project/database
-and current offered action; the skill, not the CLI, checks chat approval.
+not shell arguments. As before, `prune scan --for-wrap-up` and `prune apply`
+require direct local database binding. Ordinary `prune scan` remains a
+read-only open without the wrap-up binding requirement. Apply verifies
+the selected project/database and current offered action; the skill, not
+the CLI, checks chat approval.
 Windows compares the file identity of SQLite's open database handle with the
 reviewed file. On Unix, the guard checks the current path identity around
 SQLite's open-file move check without reopening the database. It requires the

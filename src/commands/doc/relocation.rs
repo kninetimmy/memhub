@@ -22,65 +22,89 @@ use super::path::{
 pub(in crate::commands) const LEGACY_MOVE_HINT: &str =
     "Possible checkout move. Review `memhub doc repair-paths` before changing the stored document.";
 
-/// No filenames are guessed or searched by content. Consider only exact
-/// suffixes below a vanished directory, never below the current checkout.
+/// Consider exact suffixes only, not a basename or content search across
+/// the checkout. The old source must be missing, not every parent directory.
 fn old_suffixes<'a>(root: &Path, old: &'a Path) -> impl Iterator<Item = (&'a Path, String)> {
     old.ancestors().skip(1).filter_map(move |ancestor| {
-        if !ancestor.is_absolute()
-            || native_suffix(old, root).is_some()
-            || !fs::symlink_metadata(ancestor).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-        {
+        if !ancestor.is_absolute() || native_suffix(root, ancestor).is_some() {
             return None;
         }
         Some((ancestor, relative_key(old.strip_prefix(ancestor).ok()?)?))
     })
 }
 
-pub(super) fn blocked_add(conn: &Connection, root: &Path, target: &str) -> Result<Option<i64>> {
-    let mut stmt =
-        conn.prepare("SELECT id, path FROM documents WHERE project_id = 1 ORDER BY id")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let path: String = row.get(1)?;
-        let path = Path::new(&path);
-        if old_suffixes(root, path).any(|(_, suffix)| suffix == target) && missing_source(path) {
-            return Ok(Some(row.get(0)?));
-        }
-    }
-    Ok(None)
+#[derive(Default)]
+pub(in crate::commands) struct MoveEvidence {
+    observed: BTreeMap<String, DocumentFile>,
+    inferred_roots: BTreeSet<PathBuf>,
+    claims: HashMap<String, BTreeSet<i64>>,
 }
 
-/// A same-suffix candidate is enough to withhold an archive suggestion,
-/// even if it isn't enough to infer a single root or authorize a repair.
-pub(in crate::commands) fn possible_move(
-    root: &Path,
-    old: &Path,
-    protected: &[FileIdentity],
-) -> bool {
-    let mut suffixes = old_suffixes(root, old).peekable();
-    if suffixes.peek().is_none() {
-        return false;
-    }
-    let extra;
-    let protected = if protected.is_empty() {
-        let Ok(ids) = protected_project_files(&ProjectPaths::for_repo_root(root)) else {
-            // Cannot rule out a relocation safely; don't suggest archive.
-            return true;
-        };
-        extra = ids;
-        &extra
-    } else {
-        protected
-    };
-    suffixes.any(|(_, key)| {
-        matches!(
-            document_file(root, Path::new(&key), protected),
-            DocumentFile::Readable {
-                ingest_key: true,
-                ..
+impl MoveEvidence {
+    pub(in crate::commands) fn inspect(
+        conn: &Connection,
+        root: &Path,
+        protected: &[FileIdentity],
+    ) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let mut evidence = Self::default();
+        let mut candidates = Vec::new();
+        let mut local_protected = Vec::new();
+        let mut stmt =
+            conn.prepare("SELECT id, path, content_hash FROM documents WHERE project_id = 1")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(1)?;
+            let path = Path::new(&path);
+            if native_suffix(path, &root).is_some() || !missing_source(path) {
+                continue;
             }
-        )
-    })
+            let stored_hash: String = row.get(2)?;
+            let id: i64 = row.get(0)?;
+            for (old_root, key) in old_suffixes(&root, path) {
+                if protected.is_empty() && local_protected.is_empty() {
+                    local_protected = protected_project_files(&ProjectPaths::for_repo_root(&root))?;
+                }
+                let ids = if protected.is_empty() {
+                    &local_protected
+                } else {
+                    protected
+                };
+                let file = evidence
+                    .observed
+                    .entry(key.clone())
+                    .or_insert_with(|| document_file(&root, Path::new(&key), ids));
+                if let DocumentFile::Readable {
+                    hash,
+                    ingest_key: true,
+                    ..
+                } = file
+                {
+                    if *hash == stored_hash {
+                        evidence.inferred_roots.insert(old_root.to_owned());
+                    }
+                    candidates.push((id, old_root.to_owned(), key));
+                }
+            }
+        }
+        for (id, old_root, key) in candidates {
+            // A basename alone says nothing about checkout ownership. A
+            // matching directory suffix or a hash-backed root is credible
+            // enough to pause, not enough to relink without confirmation.
+            if key.contains('/') || evidence.inferred_roots.contains(&old_root) {
+                evidence.claims.entry(key).or_default().insert(id);
+            }
+        }
+        Ok(evidence)
+    }
+
+    pub(in crate::commands) fn possible_move(&self, id: i64) -> bool {
+        self.claims.values().any(|rows| rows.contains(&id))
+    }
+
+    pub(super) fn blocked_add(&self, target: &str) -> Option<i64> {
+        self.claims.get(target)?.first().copied()
+    }
 }
 
 struct Row {
@@ -243,33 +267,11 @@ fn plan(
     )?.query_map([], |r| Ok(Row {
         id: r.get(0)?, path: r.get(1)?, hash: r.get(2)?, state: r.get(3)?,
     }))?.collect::<rusqlite::Result<_>>()?;
-    let mut observed = BTreeMap::new();
-    let mut inferred_roots = BTreeSet::new();
-    let mut claims = HashMap::<String, BTreeSet<i64>>::new();
-    if explicit_root.is_none() {
-        for row in &rows {
-            let path = Path::new(&row.path);
-            if !missing_source(path) {
-                continue;
-            }
-            for (root, key) in old_suffixes(&checkout, path) {
-                if let DocumentFile::Readable {
-                    hash,
-                    ingest_key: true,
-                    ..
-                } = observed
-                    .entry(key.clone())
-                    .or_insert_with(|| document_file(&checkout, Path::new(&key), protected))
-                {
-                    claims.entry(key).or_default().insert(row.id);
-                    // A same-suffix edit alone can't establish which root moved.
-                    if *hash == row.hash {
-                        inferred_roots.insert(root.to_owned());
-                    }
-                }
-            }
-        }
-    }
+    let MoveEvidence {
+        mut observed,
+        inferred_roots,
+        claims,
+    } = MoveEvidence::inspect(conn, &checkout, protected)?;
     let previous_root = explicit_root
         .clone()
         .or_else(|| (inferred_roots.len() == 1).then(|| inferred_roots.first().unwrap().clone()));
@@ -308,7 +310,11 @@ fn plan(
                 skip("old path does not have a safe portable suffix");
                 continue;
             };
-            if occupied.contains(&key) || claims.get(&key).is_some_and(|rows| rows.len() > 1) {
+            if occupied.contains(&key)
+                || claims
+                    .get(&key)
+                    .is_some_and(|ids| ids.iter().any(|&id| id != row.id))
+            {
                 skip("another document claims this checkout path");
                 continue;
             }

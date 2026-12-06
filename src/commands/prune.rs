@@ -19,9 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::doc::path::{DocumentFile, document_file, read_document_file, timestamp};
 use super::doc::{
-    LEGACY_MOVE_HINT,
+    LEGACY_MOVE_HINT, MoveEvidence,
     path::{recorded_path, repo_key},
-    possible_move,
 };
 use crate::config::ProjectConfig;
 use crate::db::{self, ProjectPaths};
@@ -563,6 +562,7 @@ fn visit_documents(
 ) -> Result<()> {
     let mut stmt = conn.prepare(&document_query(selected.is_some()))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(selected))?;
+    let mut moves = None;
     while let Some(row) = rows.next()? {
         let row_id: i64 = row.get(0)?;
         let path: String = row.get(1)?;
@@ -571,8 +571,17 @@ fn visit_documents(
         let state: String = row.get(4)?;
         let (on_disk, content) =
             read_document_file(root, Path::new(&path), capture_bytes, protected_files);
-        let relocation = matches!(on_disk, DocumentFile::Missing)
-            && possible_move(root, Path::new(&path), protected_files);
+        let relocation =
+            if matches!(on_disk, DocumentFile::Missing) && Path::new(&path).is_absolute() {
+                if moves.is_none() {
+                    moves = Some(MoveEvidence::inspect(conn, root, protected_files)?);
+                }
+                moves
+                    .as_ref()
+                    .is_some_and(|moves| moves.possible_move(row_id))
+            } else {
+                false
+            };
         let (reason, action) = match &on_disk {
             DocumentFile::LiveDatabase => continue,
             DocumentFile::Readable { hash, .. } if *hash == ingested_hash => continue,

@@ -62,18 +62,14 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
         "# Steady\n\nanchor evidence",
     )
     .unwrap();
-    fs::write(
-        f.repo.join("guides/edited.md"),
-        "# Original\n\nvelvetplatypus",
-    )
-    .unwrap();
+    fs::write(f.repo.join("edited.md"), "# Original\n\nvelvetplatypus").unwrap();
     let external = f.temp.path().join("outside.md");
     fs::write(&external, "# External\n\nouter evidence").unwrap();
     let steady = add(&f, "guides/steady.md");
-    let edited = add(&f, "guides/edited.md");
+    let edited = add(&f, "edited.md");
     let outside = add(&f, external.to_str().unwrap());
     assert_eq!(steady["path"], "guides/steady.md");
-    assert_eq!(edited["path"], "guides/edited.md");
+    assert_eq!(edited["path"], "edited.md");
     assert_eq!(
         outside["path"],
         external.canonicalize().unwrap().to_str().unwrap()
@@ -85,7 +81,7 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
     let edited_id = edited["id"].as_i64().unwrap();
     let old_root = f.repo.canonicalize().unwrap();
     let old_steady = old_key(&f, "guides/steady.md", steady_id);
-    let old_edited = old_key(&f, "guides/edited.md", edited_id);
+    let old_edited = old_key(&f, "edited.md", edited_id);
     let again = add(&f, "guides/steady.md");
     assert_eq!(again["id"], steady_id);
     assert_eq!(again["status"], "unchanged");
@@ -93,18 +89,27 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
     let before = snapshot(&f);
 
     move_checkout(&mut f, "moved");
-    fs::write(f.repo.join("guides/edited.md"), "# Edited\n\ncopperotter").unwrap();
+    // The old location can be partially recreated; the unchanged nested
+    // document still corroborates the same former root for the edited one.
+    fs::create_dir_all(old_root.join("guides")).unwrap();
+    fs::write(f.repo.join("edited.md"), "# Edited\n\ncopperotter").unwrap();
     let check = document_sources(&f);
     assert_eq!(check["status"], "warn");
     assert_eq!(
         check["message"],
         "0 checkout-relative, 3 absolute; 2 unavailable (2 possible relocations)"
     );
+    let strict = f.run(&["doctor", "--strict", "--json"]);
+    assert_eq!(strict.status.code(), Some(1));
+    let strict: Value = serde_json::from_slice(&strict.stdout).unwrap();
+    assert!(
+        strict["doctor"]["checks"]
+            .as_array()
+            .unwrap()
+            .contains(&check)
+    );
     let scan = f.scan();
-    for (id, file) in [
-        (steady_id, "guides/steady.md"),
-        (edited_id, "guides/edited.md"),
-    ] {
+    for (id, file) in [(steady_id, "guides/steady.md"), (edited_id, "edited.md")] {
         let item = row_item(&scan, "out_of_date_document", id);
         assert_eq!(item["actions"].as_array().unwrap().len(), 1);
         assert_eq!(item["actions"][0]["action"], "keep");
@@ -122,16 +127,12 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
     assert_eq!(plan["previous_root"], old_root.to_str().unwrap());
     assert_eq!(plan["changes"][0]["to"], "guides/steady.md");
     assert_eq!(plan["changes"][0]["file_changed"], false);
-    assert_eq!(plan["changes"][1]["to"], "guides/edited.md");
+    assert_eq!(plan["changes"][1]["to"], "edited.md");
     assert_eq!(plan["changes"][1]["file_changed"], true);
     assert_eq!(plan["applied"], false);
     assert_eq!(f.json(&["doc", "ls", "--json"]), list_before);
 
-    fs::write(
-        f.repo.join("guides/edited.md"),
-        "# Edited again\n\ncopperotter",
-    )
-    .unwrap();
+    fs::write(f.repo.join("edited.md"), "# Edited again\n\ncopperotter").unwrap();
     let stale = f.run(&[
         "doc",
         "repair-paths",
@@ -153,7 +154,7 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
     assert_eq!(applied["applied"], true);
     assert_eq!(applied["changes"], new_plan["changes"]);
     assert_eq!(snapshot(&f), before);
-    let shown = f.json(&["doc", "show", "guides/edited.md", "--json"]);
+    let shown = f.json(&["doc", "show", "edited.md", "--json"]);
     assert_eq!(shown["id"], edited_id);
     assert!(
         shown["chunks"][0]["body"]
@@ -175,7 +176,7 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
     let after_move = f.json(&["doc", "repair-paths", "--json"]);
     assert!(after_move["confirmation"].is_null());
     assert_eq!(after_move["changes"], json!([]));
-    let moved_path = f.repo.join("guides/edited.md");
+    let moved_path = f.repo.join("edited.md");
     assert_eq!(
         f.json(&["doc", "show", moved_path.to_str().unwrap(), "--json"]),
         shown
@@ -191,7 +192,7 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
         "re_ingest",
     );
     f.ok(&args);
-    let refreshed = f.json(&["doc", "show", "guides/edited.md", "--json"]);
+    let refreshed = f.json(&["doc", "show", "edited.md", "--json"]);
     assert_eq!(refreshed["id"], edited_id);
     assert!(
         refreshed["chunks"][0]["body"]
@@ -205,8 +206,18 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
 #[test]
 fn doc_relocation_explicit_root_leaves_ambiguous_missing_conflicting_and_redirected_paths() {
     let mut f = Fixture::new();
-    let other_root = f.temp.path().join("different-old-checkout");
-    let old_root = f.repo.clone(); // Non-verbatim form on Windows.
+    let canonical_root = f.repo.canonicalize().unwrap();
+    // Real ingestion used canonical keys. On macOS the fixture path can
+    // start with /var while that same directory canonicalizes to /private/var.
+    let other_root = canonical_root
+        .parent()
+        .unwrap()
+        .join("different-old-checkout");
+    let old_root = if cfg!(windows) {
+        f.repo.clone() // Exercise the non-verbatim spelling for --previous-root.
+    } else {
+        canonical_root
+    };
     for (file, text) in [
         ("one.md", "First"),
         ("two.md", "Second"),
@@ -305,4 +316,156 @@ fn doc_relocation_refuses_a_shared_sqlite_sidecar_before_opening_it() {
     assert!(!report.status.success());
     assert!(String::from_utf8_lossy(&report.stderr).contains("direct, unshared SQLite sidecars"));
     assert_eq!(fs::read(&outside).unwrap(), b"unrelated bytes");
+}
+
+#[test]
+fn doc_relocation_relative_lookup_uses_the_callers_directory() {
+    let f = Fixture::new();
+    let nested = f.repo.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(f.repo.join("guide.md"), "# Root\n\nkeep this snapshot").unwrap();
+    fs::write(nested.join("guide.md"), "# Not ingested").unwrap();
+    let id = add(&f, "guide.md")["id"].to_string();
+    let before = snapshot(&f);
+    let run = |args: &[&str]| {
+        f.command(env!("CARGO_BIN_EXE_memhub"))
+            .current_dir(&nested)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (verb, field) in [("show", "found"), ("rm", "removed")] {
+        let result = run(&["doc", verb, "guide.md", "--json"]);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let json: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(json[field], false);
+    }
+    for args in [
+        &["doc", "archive", "guide.md", "--reason", "not the root"][..],
+        &["doc", "unarchive", "guide.md"],
+    ] {
+        let result = run(args);
+        assert!(!result.status.success(), "{args:?}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("no document matched"),
+            "{args:?}: {result:?}"
+        );
+    }
+    assert_eq!(snapshot(&f), before);
+    let shown = run(&["doc", "show", &id, "--json"]);
+    assert!(shown.status.success(), "{shown:?}");
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown, f.json(&["doc", "show", "guide.md", "--json"]));
+}
+
+#[test]
+fn doc_relocation_does_not_claim_an_unrelated_external_basename() {
+    let f = Fixture::new();
+    let vendor = f.temp.path().join("vendor");
+    fs::create_dir(&vendor).unwrap();
+    let external = vendor.join("README.md");
+    fs::write(&external, "# Vendor snapshot").unwrap();
+    let metadata = add(&f, external.to_str().unwrap());
+    let id = metadata["id"].as_i64().unwrap();
+    fs::remove_dir_all(vendor).unwrap();
+    fs::write(f.repo.join("README.md"), "# Different project snapshot").unwrap();
+    let scan = f.scan();
+    let item = row_item(&scan, "out_of_date_document", id);
+    f.ok(&action(item, "archive"));
+    let new = add(&f, "README.md");
+    assert_eq!(new["status"], "created");
+    assert_ne!(new["id"], id);
+    assert_eq!(new["path"], "README.md");
+    let docs = f.json(&["doc", "ls", "--json"]);
+    let external = docs["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|doc| doc["id"] == id)
+        .unwrap();
+    assert_eq!(external["path"], metadata["path"]);
+    assert!(external["archived_at"].is_string());
+}
+
+#[test]
+fn doc_relocation_explicit_root_cannot_claim_another_credible_destination() {
+    let mut f = Fixture::new();
+    fs::create_dir(f.repo.join("docs")).unwrap();
+    fs::write(f.repo.join("docs/guide.md"), "# Same likely destination").unwrap();
+    add(&f, "docs/guide.md");
+    let old = old_key(&f, "docs/guide.md", 1);
+    let root = old.parent().unwrap().parent().unwrap();
+    let other = root.parent().unwrap().join("other/docs/guide.md");
+    f.db()
+        .execute(
+            "INSERT INTO documents(path,title,content_hash,byte_len)
+             SELECT ?1,title,content_hash,byte_len FROM documents WHERE id = 1",
+            [other.to_str()],
+        )
+        .unwrap();
+    move_checkout(&mut f, "moved");
+    let report = f.json(&[
+        "doc",
+        "repair-paths",
+        "--json",
+        "--previous-root",
+        root.to_str().unwrap(),
+    ]);
+    assert!(report["confirmation"].is_null());
+    assert_eq!(report["changes"], json!([]));
+    assert_eq!(
+        report["skipped"][0]["reason"],
+        "another document claims this checkout path"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doc_relocation_unix_legacy_absolute_nonportable_path_can_refresh() {
+    let f = Fixture::new();
+    let source = "design:v1.md";
+    fs::write(f.repo.join(source), "# Original").unwrap();
+    let refused = f.run(&["doc", "add", "--", source]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not portable"));
+    fs::write(f.repo.join("portable.md"), "# Original").unwrap();
+    let id = add(&f, "portable.md")["id"].as_i64().unwrap();
+    let legacy = old_key(&f, source, id);
+    fs::write(f.repo.join(source), "# Edited").unwrap();
+    let scan = f.scan();
+    f.ok(&action(
+        row_item(&scan, "out_of_date_document", id),
+        "re_ingest",
+    ));
+    let shown = f.json(&["doc", "show", &id.to_string(), "--json"]);
+    assert_eq!(shown["path"], legacy.to_str().unwrap());
+    assert_eq!(shown["chunks"][0]["body"], "# Edited");
+    assert!(items(&f.scan()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn doc_relocation_human_preview_escapes_path_boundaries() {
+    let mut f = Fixture::new();
+    let key = "line\nbreak\u{1b}.md";
+    fs::write(f.repo.join(key), "# Snapshot").unwrap();
+    let id = add(&f, key)["id"].as_i64().unwrap();
+    let old = old_key(&f, key, id);
+    move_checkout(&mut f, "moved\ncheckout");
+    let output = String::from_utf8(f.ok(&["doc", "repair-paths"])).unwrap();
+    let checkout = f.repo.canonicalize().unwrap();
+    assert!(
+        output
+            .lines()
+            .any(|line| line == format!("Checkout: {checkout:?}"))
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line == format!("  #{id}: {old:?} -> {key:?}"))
+    );
+    assert!(!output.contains('\u{1b}'));
+    let json = f.json(&["doc", "repair-paths", "--json"]);
+    assert_eq!(json["changes"][0]["to"], key);
+    assert_eq!(json["changes"][0]["from"], old.to_str().unwrap());
 }

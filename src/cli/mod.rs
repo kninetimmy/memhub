@@ -1143,19 +1143,19 @@ pub fn run(cli: Cli) -> Result<()> {
                 if as_json {
                     println!("{}", serde_json::to_string(&report)?);
                 } else {
-                    println!("Checkout: {}", report.checkout.display());
+                    println!("Checkout: {:?}", report.checkout);
                     if let Some(root) = &report.previous_root {
                         let kind = if previous_root.is_some() {
                             "supplied"
                         } else {
                             "inferred"
                         };
-                        println!("Previous root ({kind}): {}", root.display());
+                        println!("Previous root ({kind}): {root:?}");
                     } else {
                         if report.inferred_roots.len() > 1 {
                             println!("More than one previous root matches; none was selected:");
                             for root in &report.inferred_roots {
-                                println!("  {}", root.display());
+                                println!("  {root:?}");
                             }
                         } else {
                             println!("No previous root inferred from unchanged snapshots.");
@@ -1168,10 +1168,16 @@ pub fn run(cli: Cli) -> Result<()> {
                         } else {
                             ""
                         };
-                        println!("  #{}: {} -> {}{note}", change.id, change.from, change.to);
+                        println!(
+                            "  #{}: {:?} -> {:?}{note}",
+                            change.id, change.from, change.to
+                        );
                     }
                     for skip in &report.skipped {
-                        println!("  #{}: left {} alone ({})", skip.id, skip.from, skip.reason);
+                        println!(
+                            "  #{}: left {:?} alone ({})",
+                            skip.id, skip.from, skip.reason
+                        );
                     }
                     if report.applied {
                         println!(

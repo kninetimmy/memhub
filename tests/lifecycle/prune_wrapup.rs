@@ -39,7 +39,14 @@ fn doc_relocation_withdraws_a_previously_reviewed_wrapup_archive() {
     let source = f.repo.join("docs/guide.md");
     fs::write(&source, "# Archived review must not win").unwrap();
     let doc = f.json(&["doc", "add", "--json", "docs/guide.md"]);
-    let old = f.temp.path().join("vanished/docs/guide.md");
+    // Derive the missing key from the canonical file, as ingestion did.
+    // A raw macOS temp path can itself be a symlink (/var -> /private/var).
+    let canonical = source.canonicalize().unwrap();
+    let base = canonical.ancestors().nth(3).unwrap();
+    assert_eq!(base, f.temp.path().canonicalize().unwrap());
+    let old = base.join("vanished/docs/guide.md");
+    // Empty directories at the old location do not make this an archive.
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
     f.db()
         .execute(
             "UPDATE documents SET path = ?1 WHERE id = 1",
