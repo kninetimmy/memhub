@@ -1,65 +1,37 @@
-//! `memhub upgrade` — one dependable command to bring every memhub
-//! install on this machine to a coherent, working state (decision 96,
-//! resolves task 48, subsumes recurring task 39).
+//! `memhub upgrade` — update the PATH executable and bring each known
+//! database on the machine to head (decision 96).
 //!
-//! Two phases. The phase the user invokes (`finish == false`) is
-//! orchestration, run by the *old* binary: rebuild + install, fix the
-//! `~/.local/bin` PATH shadow once, then re-exec the *freshly
-//! installed* binary with `--finish` so the migrate + verify pass runs
-//! under new code (old code only knows old migrations). The `--finish`
-//! phase enumerates instances from the self-maintaining registry
-//! (never a filesystem scan), brings each repo DB + the global store to
-//! head, smoke-tests recall, and prints a per-instance table.
+//! Orchestration builds from source; the verified new binary runs migration,
+//! recall smoke checks, hooks, and per-instance reporting.
 //!
-//! ## Windows self-replace (the staging hop)
+//! Before #491, orchestration ran `cargo install` into Cargo's real bin,
+//! then fixed the special `~/.local/bin` shadow and ran Cargo's binary
+//! even if the PATH fix was declined or failed. Windows staged away from
+//! Cargo's build/install paths and unconditionally renamed its existing
+//! install destination to `memhub.exe.old-*` before building, restoring it
+//! on failure if possible. A staged Windows run retried Cargo up to three
+//! times; now the scratch build and replacement each get one attempt.
 //!
-//! The two-phase design above assumes the orchestrating process can run
-//! `cargo install` to replace *its own running binary* and then re-exec
-//! the result. That holds on Unix (a running image can be `unlink`'d /
-//! `rename`'d over) but **not on Windows**, where the image of a running
-//! `.exe` is locked. cargo install must overwrite both files in the
-//! conflict set — `target\release\memhub.exe` (its build artifact) and
-//! `~\.cargo\bin\memhub.exe` (its install dest) — and the user always
-//! invokes one of them.
+//! After #491, orchestration previews and compares the actual PATH entry
+//! with Cargo's destination, and installs to neither during the build.
+//! It atomically replaces only the approved native executable, preserving
+//! symlinks by updating their target. A locked file is not renamed aside.
+//! The stale shim and legacy `.old-*` sweeps now run after verified
+//! replacement instead of during preflight and preserve both installations.
+//! The finish process runs from the private Cargo artifact and checks the
+//! selected executable against it before starting any database work.
 //!
-//! Fix: an OS-gated pre-hop. On Windows, if the running image is in the
-//! conflict set, copy ourselves to a `%TEMP%` shim, re-launch that with
-//! `--staged`, and exit so the original releases its image lock. The
-//! staged copy (image ∉ conflict set) then runs the unchanged
-//! orchestration. The original cannot wait and propagate the real exit
-//! code (waiting keeps its image locked), so the staged run records the
-//! outcome to `~/.memhub/last_upgrade.json` and a final `memhub
-//! upgrade:` line. Interactive runs stage automatically; non-interactive
-//! runs (CI) require `--allow-self-stage` so the exit-code loss is never
-//! silent. Unix is untouched — `stage_decision` returns `Orchestrate`.
-//!
-//! ## Windows locked destination (a second, unrelated process)
-//!
-//! The staging hop above only frees *the orchestrator's own* image lock.
-//! It does nothing when some completely different running memhub
-//! process — e.g. a live `memhub` MCP server attached to an agent
-//! session — holds `~/.cargo/bin/memhub.exe` open: that process is not
-//! going anywhere just because we relaunched ourselves elsewhere, so
-//! `cargo install` fails every retry (as it did on 2026-07-13, all 3
-//! staged attempts). Fix: Windows permits *renaming* a file that is
-//! open/mapped for execution — only deleting or overwriting it in place
-//! is blocked — which is exactly the manual workaround that resolved
-//! that incident. So immediately before the first `cargo install`
-//! attempt, `cargo_install_with_retry` unconditionally renames an
-//! existing install destination aside to `memhub.exe.old-<timestamp>`
-//! (`rename_locked_dest_aside`) whether or not anything is actually
-//! holding it; cargo install then simply creates a fresh file at the
-//! now-empty path. This is not a lock probe — the rename itself always
-//! succeeds, locked or not — so leftovers are bounded by sweeping on
-//! every run: `orchestrate_phase` first best-effort deletes `.old-*`
-//! files left by earlier runs (`sweep_stale_old_exes`, skipping any
-//! still open), then reports whatever is renamed-aside or still left
-//! over in the upgrade summary. Never fatal, and Unix is untouched (the
-//! rename/sweep pair only runs under `cfg!(windows)`).
+//! Windows still stages a temporary copy and exits with code 3 when this
+//! process itself locks the destination. Non-interactive staging needs
+//! `--allow-self-stage`; this is separate from approving a PATH mismatch.
+//! Before #491, `--staged` skipped self-relaunch without a parent preview;
+//! now the staged child requires and rechecks that approved preview.
 
+mod cargo_home;
+mod executable;
 mod prune_report;
 
-use std::io::{IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -71,6 +43,7 @@ use crate::commands::index;
 use crate::commands::install_manifest::{self, InstallManifest};
 use crate::config::{ProjectConfig, RetrievalMode};
 use crate::db;
+use crate::fs_identity::file_identity;
 use crate::retrieval::util::sha256_hex;
 use crate::retrieval::{self, RecallOptions};
 use crate::{MemhubError, Result};
@@ -81,7 +54,7 @@ pub struct UpgradeArgs {
     pub also: Vec<PathBuf>,
     pub dry_run: bool,
     pub json: bool,
-    /// Hidden: set on the re-exec'd child so it runs only the migrate +
+    /// Hidden: set on the private build so it runs only the migrate +
     /// verify pass and does not recurse into install / re-exec.
     pub finish: bool,
     /// Hidden: set on the Windows staged temp copy so it runs the real
@@ -91,8 +64,7 @@ pub struct UpgradeArgs {
     /// attached (CI/scripts). Without it, a non-interactive run that
     /// would need staging fails loudly instead of silently returning 0.
     pub allow_self_stage: bool,
-    /// Skip the confirmation prompt before replacing a non-symlink
-    /// `~/.local/bin/memhub` shadow.
+    /// Approve replacing the PATH executable when it differs from Cargo's.
     pub yes: bool,
     /// Skip resyncing installed agent skill wrappers (decision 97).
     pub no_skills: bool,
@@ -134,13 +106,8 @@ const ORPHAN_REMEDIATION: &str =
 /// (e.g. an older orchestrate binary, or nothing protected) => no notice.
 const FIRSTRUN_ENV: &str = "MEMHUB_UPGRADE_RESYNC_FIRSTRUN";
 
-/// Windows only: crosses the orchestrate->finish process boundary with
-/// the abbreviated paths of any `memhub.exe.old-*` install destination
-/// left behind this run — one this run itself renamed aside
-/// (`rename_locked_dest_aside`), plus any from earlier runs that
-/// `sweep_stale_old_exes` could not remove because something still has
-/// them open. Absent/empty => nothing to report. JSON-encoded `Vec<String>`,
-/// same shape as `SKILLS_ENV`/`ORPHANS_ENV`.
+/// Windows only: legacy `memhub.exe.old-*` paths the sweep could not remove.
+/// Absent/empty => nothing to report. JSON-encoded `Vec<String>`.
 const OLD_EXE_ENV: &str = "MEMHUB_UPGRADE_OLD_EXE_JSON";
 
 /// Exit code from a Windows staged handoff: the real upgrade continues in
@@ -175,61 +142,87 @@ pub fn run(cwd: &Path, args: UpgradeArgs) -> Result<()> {
         return verify_last();
     }
     if args.finish {
-        return finish_phase(cwd, &args);
+        let handoff = read_finish_handoff()?;
+        return finish_phase(cwd, &args, &handoff);
+    }
+    if args.staged {
+        let approved = std::env::var(executable::APPROVAL_ENV).map_err(|_| {
+            MemhubError::InvalidInput("upgrade --staged lacks an approved target".to_string())
+        })?;
+        write_last_upgrade(
+            UpgradeReportState::Pending,
+            "upgrade started; completion not yet recorded",
+        );
+        return match prepare(cwd).and_then(|preview| {
+            if serde_json::to_string(&preview)? != approved {
+                return Err(MemhubError::InvalidInput(
+                    "PATH or Cargo target changed since preview; retry the upgrade".to_string(),
+                ));
+            }
+            orchestrate_phase(cwd, &args, &preview)
+        }) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let msg = format!("upgrade failed before the migrate phase: {e}");
+                write_last_upgrade(UpgradeReportState::Failed, &msg);
+                println!("memhub upgrade: FAILED — {msg}");
+                Err(e)
+            }
+        };
     }
 
-    // Windows-only self-replace gate. Best-effort sweep first so an
-    // earlier run's abandoned shim never accumulates.
-    if cfg!(windows) && !args.staged {
-        sweep_stale_staging();
+    let preview = prepare(cwd)?;
+    if args.dry_run {
+        return dry_run_report(cwd, &args, &preview);
     }
-    let in_conflict =
-        cfg!(windows) && !args.staged && !args.dry_run && current_exe_in_conflict_set(cwd);
+    preview.print();
+    let target = preview.target()?;
+    if preview.needs_approval()
+        && !confirm(
+            "Replace the PATH executable instead of the Cargo destination?",
+            args.yes,
+        )
+    {
+        return Err(MemhubError::InvalidInput(
+            "PATH executable replacement not approved; no changes made. Use --yes to approve it unattended"
+                .to_string(),
+        ));
+    }
+
+    let in_conflict = cfg!(windows) && target.is_running()?;
     match stage_decision(
-        cfg!(windows),
-        args.staged,
-        args.dry_run,
         in_conflict,
         std::io::stdin().is_terminal(),
         args.allow_self_stage,
     ) {
-        StageDecision::Orchestrate if args.staged => {
-            // A parent exited 0 to relaunch us, so this run's real exit
-            // code is lost to the invoking shell. Make every terminal
-            // state durable: write a "started" marker up front (so a
-            // killed-mid-run staged child reads as not-yet-done, never a
-            // stale success), and convert an early orchestrate failure
-            // — cargo install exhausted, re-exec couldn't launch — into
-            // a recorded ok:false. The success and finish-phase-failure
-            // states are already recorded by finish_phase in the
-            // re-exec'd grandchild before this process exits.
-            write_last_upgrade(
-                UpgradeReportState::Pending,
-                "upgrade started; completion not yet recorded",
-            );
-            match orchestrate_phase(cwd, &args) {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    let msg = format!("upgrade failed before the migrate phase: {e}");
-                    write_last_upgrade(UpgradeReportState::Failed, &msg);
-                    println!("memhub upgrade: FAILED — {msg}");
-                    Err(e)
-                }
-            }
-        }
-        StageDecision::Orchestrate => orchestrate_phase(cwd, &args),
-        StageDecision::Stage => stage_and_relaunch(cwd, &args),
+        StageDecision::Orchestrate => orchestrate_phase(cwd, &args, &preview),
+        StageDecision::Stage => stage_and_relaunch(cwd, &args, &preview),
         StageDecision::RefuseNeedsFlag => Err(MemhubError::InvalidInput(
-            "memhub upgrade must replace its own running binary, which \
-             Windows forbids while it is executing. No TTY was detected \
-             (CI/script context), so the staged relaunch is not started \
-             automatically. Re-run with --allow-self-stage to permit it; \
-             note the invoking shell will then receive exit code 3 \
-             (handed off; result pending) — poll `memhub upgrade \
-             --verify-last`, or read the final 'memhub upgrade:' line."
+            "memhub upgrade must replace its own running binary, which Windows forbids \
+             while it is executing. No TTY was detected. Re-run with --allow-self-stage \
+             to permit relaunch; the invoking shell then gets exit code 3 (result pending). \
+             Check `memhub upgrade --verify-last` or the final 'memhub upgrade:' line."
                 .to_string(),
         )),
     }
+}
+
+fn read_finish_handoff() -> Result<executable::FinishHandoff> {
+    let missing = || {
+        MemhubError::InvalidInput(
+            "upgrade --finish lacks the internal fresh-build handoff; build current source into \
+             a separate scratch target directory and invoke that executable directly \
+             (see docs/reference/operations.md)"
+                .to_string(),
+        )
+    };
+    let input = std::io::stdin();
+    if input.is_terminal() {
+        return Err(missing());
+    }
+    // Only the internal child reads this bounded pipe, never a caller's
+    // MEMHUB_UPGRADE_FRESH_BUILD path (including legacy invocations).
+    serde_json::from_reader(input.lock().take(64 * 1024)).map_err(|_| missing())
 }
 
 /// What `run()` should do once the OS / invocation facts are known.
@@ -246,20 +239,10 @@ enum StageDecision {
     RefuseNeedsFlag,
 }
 
-fn stage_decision(
-    is_windows: bool,
-    staged: bool,
-    dry_run: bool,
-    in_conflict: bool,
-    interactive: bool,
-    allow_self_stage: bool,
-) -> StageDecision {
-    // Unix never stages; the staged child, dry-run, and any run whose
-    // image is not in cargo's conflict set orchestrate directly.
-    if !is_windows || staged || dry_run || !in_conflict {
-        return StageDecision::Orchestrate;
-    }
-    if interactive || allow_self_stage {
+fn stage_decision(in_conflict: bool, interactive: bool, allow_self_stage: bool) -> StageDecision {
+    if !in_conflict {
+        StageDecision::Orchestrate
+    } else if interactive || allow_self_stage {
         StageDecision::Stage
     } else {
         StageDecision::RefuseNeedsFlag
@@ -270,41 +253,9 @@ fn stage_decision(
 // Windows self-replace staging hop
 // ---------------------------------------------------------------------
 
-/// The two files `cargo install --path . --force --locked` overwrites: its build
-/// artifact under the source repo's `target/release/`, and its install
-/// destination in the cargo bin. The orchestrator's own image must be
-/// neither.
-fn conflict_set(cwd: &Path) -> Vec<PathBuf> {
-    let mut set = vec![cwd.join("target").join("release").join(bin_name())];
-    if let Ok(cb) = cargo_bin_path() {
-        set.push(cb);
-    }
-    set
-}
-
-/// Pure membership test (canonicalizing so a symlinked cargo bin or a
-/// relative `target/` still matches). Split out for unit tests.
-fn path_in_conflict_set(exe: &Path, set: &[PathBuf]) -> bool {
-    set.iter().any(|p| same_file(exe, p))
-}
-
-fn current_exe_in_conflict_set(cwd: &Path) -> bool {
-    match std::env::current_exe() {
-        Ok(exe) => path_in_conflict_set(&exe, &conflict_set(cwd)),
-        // If we cannot resolve our own path, assume the worst (in
-        // conflict) so we stage rather than risk the self-replace lock.
-        Err(_) => true,
-    }
-}
-
-/// Copy this binary to a `%TEMP%` shim, relaunch it with `--staged`
-/// inheriting this console, and exit so the original releases its image
-/// lock. The shim image is not in cargo's conflict set, so the staged
-/// run's `cargo install` can replace both files freely (mirrors the
-/// proven manual `%TEMP%` workaround). We cannot wait on the child —
-/// waiting keeps our image locked — so the staged run owns the outcome
-/// reporting (`~/.memhub/last_upgrade.json` + final line).
-fn stage_and_relaunch(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
+/// Relaunch a temporary copy and release this process's lock on the destination.
+fn stage_and_relaunch(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview) -> Result<()> {
+    let approved = serde_json::to_string(preview)?;
     let src = std::env::current_exe().map_err(|e| {
         MemhubError::InvalidInput(format!("cannot resolve current exe to stage: {e}"))
     })?;
@@ -313,14 +264,27 @@ fn stage_and_relaunch(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
         std::process::id(),
         now_stamp()
     ));
-    std::fs::copy(&src, &shim).map_err(|e| {
-        MemhubError::InvalidInput(format!(
+    let mut staged = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&shim)?;
+    let copy =
+        std::fs::File::open(src).and_then(|mut image| std::io::copy(&mut image, &mut staged));
+    drop(staged);
+    if let Err(e) = copy {
+        let _ = std::fs::remove_file(&shim);
+        return Err(MemhubError::InvalidInput(format!(
             "could not stage upgrade binary to {}: {e}",
             shim.display()
-        ))
-    })?;
+        )));
+    }
 
-    let mut cmd = staged_relaunch_command(&shim, cwd, args);
+    let make_command = || {
+        let mut cmd = staged_relaunch_command(&shim, cwd, args);
+        cmd.env(executable::APPROVAL_ENV, &approved);
+        cmd
+    };
+    let mut cmd = make_command();
 
     // Break away from any job object the terminal placed us in so the
     // staged child survives our imminent exit. Harmless if not jobbed;
@@ -333,18 +297,21 @@ fn stage_and_relaunch(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB)
             .spawn()
-            .or_else(|_| staged_relaunch_command(&shim, cwd, args).spawn())
+            .or_else(|_| make_command().spawn())
     };
     #[cfg(not(windows))]
     let spawned = cmd.spawn();
 
-    spawned.map_err(|e| MemhubError::ExternalCommand {
-        command: format!("{} upgrade --staged", shim.display()),
-        stderr: format!("could not launch staged upgrade copy ({e})"),
-    })?;
+    if let Err(e) = spawned {
+        let _ = std::fs::remove_file(&shim);
+        return Err(MemhubError::ExternalCommand {
+            command: format!("{} upgrade --staged", shim.display()),
+            stderr: format!("could not launch staged upgrade copy ({e})"),
+        });
+    }
 
     println!(
-        "==> Windows: relaunched a staged copy ({}) so cargo can replace \
+        "==> Windows: relaunched a staged copy ({}) so upgrade can replace \
          this binary. This shell returns now with exit code {EXIT_HANDED_OFF} \
          (handed off; result pending). Watch the staged run's final \
          'memhub upgrade:' line, or poll with `memhub upgrade --verify-last`.",
@@ -369,8 +336,8 @@ fn stage_and_relaunch(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
 /// job-forbidden fallback) build their `Command` through this so they
 /// cannot diverge again.
 ///
-/// `--staged` is added here; `stage_decision` keys the
-/// orchestrate-vs-stage choice off it. Deliberately NOT forwarded:
+/// `--staged` is added here; the child checks the approved preview again.
+/// Deliberately NOT forwarded:
 /// `--allow-self-stage` (moot — `--staged` already forces `Orchestrate`
 /// in the child), `--dry-run` (staging is gated on `!dry_run` upstream),
 /// and `--finish` (a different phase with its own minimal flag set).
@@ -410,7 +377,7 @@ fn staged_relaunch_command(shim: &Path, cwd: &Path, args: &UpgradeArgs) -> Comma
 /// hour from the temp dir. Hour guard avoids racing a concurrent
 /// upgrade; the live shim of the current staged run stays locked and is
 /// simply skipped (best-effort, never fatal).
-fn sweep_stale_staging() {
+fn sweep_stale_staging(active: &Path, cargo_bin: &Path) {
     let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };
@@ -426,10 +393,30 @@ fn sweep_stale_staging() {
             .and_then(|m| m.modified())
             .map(|m| m < cutoff)
             .unwrap_or(false);
-        if old {
-            let _ = std::fs::remove_file(entry.path());
+        let path = entry.path();
+        if old && can_sweep_upgrade_file(&path, active, cargo_bin) {
+            let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn existing_cleanup_entry(path: &Path) -> io::Result<Option<&Path>> {
+    // A dangling link is an entry whose identity we cannot verify, not absence.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(Some(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn can_sweep_upgrade_file(candidate: &Path, active: &Path, cargo_bin: &Path) -> bool {
+    let (Ok(candidate), Ok(active)) = (file_identity(candidate), file_identity(active)) else {
+        return false;
+    };
+    active != candidate
+        && existing_cleanup_entry(cargo_bin).is_ok_and(|cargo| {
+            cargo.is_none_or(|path| file_identity(path).is_ok_and(|id| id != candidate))
+        })
 }
 
 /// Compact monotonic-ish stamp for unique shim names within a process.
@@ -441,62 +428,16 @@ fn now_stamp() -> u128 {
 }
 
 // ---------------------------------------------------------------------
-// Windows locked-destination rename-aside
+// Legacy Windows install leftovers
 // ---------------------------------------------------------------------
-//
-// See the module-level "Windows locked destination" doc above for the
-// scenario this handles: a SECOND, unrelated memhub process (not this
-// orchestrator — the staging hop above already keeps this process's own
-// image out of cargo's conflict set) holding the install destination
-// open. Retrying `cargo install` cannot fix that; renaming the
-// destination aside can.
 
-/// Filename prefix for a renamed-aside install destination. Distinct
-/// from `sweep_stale_staging`'s `memhub-upgrade-*` shim prefix so the two
-/// sweeps can never collide.
-fn old_exe_prefix() -> String {
-    format!("{}.old-", bin_name())
-}
-
-/// Pure naming logic, split out so it is unit-testable without touching
-/// the filesystem or the (time-dependent) real `now_stamp()`.
-fn old_exe_name(stamp: u128) -> String {
-    format!("{}{stamp}", old_exe_prefix())
-}
-
-/// Selection predicate for the stale-sweep: true for a filename this
-/// module could have renamed a destination to. Split out so the
-/// selection logic is unit-testable independent of directory scanning.
 fn is_old_exe_name(name: &str) -> bool {
-    name.starts_with(&old_exe_prefix())
+    name.starts_with(&format!("{}.old-", bin_name()))
 }
 
-/// Rename an existing install destination aside to
-/// `<bin>.old-<timestamp>`, returning the new path on success. Not a lock
-/// probe: Windows permits renaming a file that is open/mapped for
-/// execution (only deleting/overwriting it in place is blocked), so this
-/// succeeds whether or not anything currently holds `cargo_bin` open —
-/// the proven manual workaround, automated. A missing destination (the
-/// very first install) or a rename failure (e.g. a read-only mount) is a
-/// silent no-op: `cargo install` proceeds and surfaces its own error if
-/// something else is actually wrong.
-fn rename_locked_dest_aside(cargo_bin: &Path) -> Option<PathBuf> {
-    if !cargo_bin.exists() {
-        return None;
-    }
-    let old = cargo_bin.with_file_name(old_exe_name(now_stamp()));
-    std::fs::rename(cargo_bin, &old).ok().map(|_| old)
-}
-
-/// Best-effort removal of `.old-*` install destinations left by
-/// `rename_locked_dest_aside` on an earlier run. Returns the ones that
-/// could NOT be removed (still open — skipped, not retried; reclaimed on
-/// some later run once nothing maps them). Unlike `sweep_stale_staging`'s
-/// hour cutoff (which guards against racing a concurrent upgrade's live
-/// shim), a renamed-aside `.old` file plays no active role once created,
-/// so every run simply tries to delete every one it finds; a deletion
-/// failure IS the "still locked" signal, not a reason to wait.
-fn sweep_stale_old_exes(cargo_bin: &Path) -> Vec<PathBuf> {
+/// Reclaim legacy `.old-*` files only if neither installation uses them;
+/// report removal failures, not protected entries.
+fn sweep_stale_old_exes(cargo_bin: &Path, active: &Path) -> Vec<PathBuf> {
     let Some(dir) = cargo_bin.parent() else {
         return Vec::new();
     };
@@ -510,252 +451,39 @@ fn sweep_stale_old_exes(cargo_bin: &Path) -> Vec<PathBuf> {
             continue;
         }
         let path = entry.path();
-        if std::fs::remove_file(&path).is_err() {
+        if can_sweep_upgrade_file(&path, active, cargo_bin) && std::fs::remove_file(&path).is_err()
+        {
             leftover.push(path);
         }
     }
     leftover
 }
 
-/// Run `cargo install --path . --force --locked`, streaming cargo's own output.
-/// When `staged` (Windows staged run), retry a failed attempt a few
-/// times with backoff: the only expected transient is the parent's
-/// image lock lingering past its exit, and cargo's cache makes retries
-/// cheap. Non-staged / Unix keeps the original single-shot fail-fast.
-///
-/// Windows only, and orthogonal to the `staged` retry above: before the
-/// first attempt, `rename_locked_dest_aside` unconditionally renames an
-/// existing install destination aside. This is what lets THIS run
-/// succeed when some OTHER running memhub process (not this
-/// orchestrator) still has the destination open — retrying alone never
-/// resolves that, since the holder isn't going anywhere. On success,
-/// returns the renamed-aside path (if any) so the caller can report it.
-fn cargo_install_with_retry(cwd: &Path, staged: bool, cargo_bin: &Path) -> Result<Option<PathBuf>> {
-    cargo_install_with_retry_for(cwd, staged, cargo_bin, cfg!(windows), "cargo")
-}
-
-/// Same as `cargo_install_with_retry`, with two extra explicit parameters
-/// production always fixes but tests can override, for the same reason
-/// `stage_decision` takes `is_windows` as a parameter rather than reading
-/// `cfg!` internally:
-/// - `rename_aside`: whether to rename an existing destination aside
-///   before the first attempt (production: `cfg!(windows)`) — lets a
-///   test force the Windows rename-aside behavior, including the
-///   on-failure restore below, on any host.
-/// - `cargo_program`: the program `Command::new` launches (production:
-///   `"cargo"`) — lets a test point at a path that cannot possibly
-///   spawn, deterministically exercising the launch-failure branch
-///   below without touching `PATH` (process-global, so unsafe to mutate
-///   from a test in this multi-threaded harness) or needing a real
-///   missing-cargo host.
-fn cargo_install_with_retry_for(
-    cwd: &Path,
-    staged: bool,
-    cargo_bin: &Path,
-    rename_aside: bool,
-    cargo_program: &str,
-) -> Result<Option<PathBuf>> {
-    let renamed_old = if rename_aside {
-        rename_locked_dest_aside(cargo_bin)
-    } else {
-        None
-    };
-
-    let attempts = if staged { 3 } else { 1 };
-    for attempt in 1..=attempts {
-        // NB: a launch failure (cargo itself missing/unspawnable) returns
-        // immediately, same as the original `?`-propagation — it is not
-        // retried, since there is nothing transient about "cargo is not
-        // on PATH". But it must still go through the same aside-restore
-        // as an exhausted-retries build failure: `renamed_old` was
-        // already moved before this loop started, so this path can
-        // strand it exactly like a failed build can (this is what #122's
-        // review round caught — the original code let `?` skip the
-        // restore here).
-        let status = match Command::new(cargo_program)
-            .arg("install")
-            .arg("--path")
-            .arg(".")
-            .arg("--force")
-            .arg("--locked")
-            .current_dir(cwd)
-            .status()
-        {
-            Ok(status) => status,
-            Err(e) => {
-                return Err(install_failure(
-                    cargo_bin,
-                    renamed_old,
-                    format!("could not launch cargo ({e}); is it on PATH?"),
-                ));
-            }
-        };
-        if status.success() {
-            return Ok(renamed_old);
-        }
-        if attempt < attempts {
-            eprintln!(
-                "    cargo install failed (attempt {attempt}/{attempts}); the \
-                 prior binary may still be releasing its Windows image \
-                 lock — retrying in {attempt}s…"
-            );
-            std::thread::sleep(std::time::Duration::from_secs(attempt as u64));
-        }
-    }
-    Err(install_failed_after_retries(
-        cargo_bin,
-        renamed_old,
-        attempts,
-    ))
-}
-
-/// Build the terminal error once every install attempt has failed. A
-/// source tree that fails to build is expected and recoverable (fix the
-/// tree, re-run) — but if `rename_locked_dest_aside` already moved the
-/// PRIOR working binary out of the way before the first attempt
-/// (`renamed_old` is `Some`), leaving it there on failure means the
-/// machine has NO memhub binary on PATH at all: every repo's MCP server
-/// and CLI break, and there is no `memhub` left on PATH to even re-run
-/// `memhub upgrade`. So put it straight back. If the restore itself
-/// fails too (e.g. the aside file was itself removed, or the directory
-/// went read-only in between), fall back to naming the exact aside path
-/// and the manual command that restores it — never a silent "figure it
-/// out yourself". Thin wrapper over `install_failure` so this keeps its
-/// existing "build/install failed after N attempt(s)" wording (and
-/// existing tests) while sharing the restore-or-report logic with the
-/// launch-failure path below.
-fn install_failed_after_retries(
-    cargo_bin: &Path,
-    renamed_old: Option<PathBuf>,
-    attempts: i32,
-) -> MemhubError {
-    install_failure(
-        cargo_bin,
-        renamed_old,
-        format!("build/install failed after {attempts} attempt(s)"),
-    )
-}
-
-/// Shared terminal-error builder for every way `cargo_install_with_retry_for`
-/// can give up — an exhausted retry loop (`install_failed_after_retries`) or
-/// cargo itself failing to launch at all (e.g. not on PATH). `reason`
-/// describes which one, without a trailing period/semicolon; this appends
-/// the "not migrating instances" / restore outcome and formats the whole
-/// `MemhubError`. See `install_failed_after_retries`'s doc for why the
-/// restore matters at all.
-fn install_failure(cargo_bin: &Path, renamed_old: Option<PathBuf>, reason: String) -> MemhubError {
-    const COMMAND: &str = "cargo install --path . --force --locked";
-    let Some(old) = renamed_old else {
-        return MemhubError::ExternalCommand {
-            command: COMMAND.to_string(),
-            stderr: format!("{reason}; not migrating instances"),
-        };
-    };
-    match std::fs::rename(&old, cargo_bin) {
-        Ok(()) => MemhubError::ExternalCommand {
-            command: COMMAND.to_string(),
-            stderr: format!(
-                "{reason}; restored the prior binary (renamed aside before this \
-                 attempt) back to {} so memhub is still on PATH; not migrating \
-                 instances",
-                cargo_bin.display()
-            ),
-        },
-        Err(e) => MemhubError::ExternalCommand {
-            command: COMMAND.to_string(),
-            stderr: format!(
-                "{reason}; the prior binary renamed aside to {} could NOT be \
-                 restored to {} ({e}) — no memhub binary is on PATH; restore it \
-                 manually: mv \"{}\" \"{}\"",
-                old.display(),
-                cargo_bin.display(),
-                old.display(),
-                cargo_bin.display()
-            ),
-        },
-    }
-}
-
 // ---------------------------------------------------------------------
 // Phase 1: orchestration (old binary)
 // ---------------------------------------------------------------------
 
-fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
+fn prepare(cwd: &Path) -> Result<executable::Preview> {
     ensure_source_repo(cwd)?;
-    let cargo_bin = cargo_bin_path()?;
+    let preview = executable::Preview::discover(cwd)?;
+    preview.reject_cargo_run(cwd)?;
+    Ok(preview)
+}
 
-    // CARGO_INSTALL_ROOT / cargo config `install.root` redirect where
-    // `cargo install` actually writes; `cargo_bin_path()` above knows
-    // nothing about either, so step 4's `--finish` re-exec would target
-    // whatever STALE binary already sits at the assumed path rather than
-    // the one just built, running migrate + verify under old code.
-    // Refuse loudly rather than risk that silently — before dry-run too,
-    // so a preview surfaces the same problem instead of a clean report
-    // that a real run would then contradict.
-    if let Some(reason) = install_root_override(cwd) {
-        return Err(MemhubError::InvalidInput(format!(
-            "cargo's install destination is overridden ({reason}); `memhub upgrade` \
-             assumes cargo installs to {} and re-execs that exact path for the \
-             migrate + verify pass. With an override in effect it would silently \
-             re-exec whatever binary already happens to be sitting there instead \
-             of the one `cargo install` just built. Refusing rather than risk \
-             running migrate/verify under stale code; unset the override (or run \
-             `cargo install` yourself and skip `memhub upgrade`'s orchestration) to \
-             proceed.",
-            cargo_bin.display()
-        )));
-    }
-
-    if args.dry_run {
-        return dry_run_report(cwd, args, &cargo_bin);
-    }
-
-    // 0. Windows only: best-effort sweep of `.old-*` install destinations
-    //    a PRIOR run left behind via the rename-aside below (see the
-    //    module-level "Windows locked destination" doc). Never fatal — a
-    //    file still open (e.g. a long-running memhub MCP server) is
-    //    simply skipped, not retried, and reported alongside anything
-    //    renamed aside this run so leftovers never silently accumulate.
-    let mut old_exe_leftovers: Vec<PathBuf> = if cfg!(windows) {
-        sweep_stale_old_exes(&cargo_bin)
+fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview) -> Result<()> {
+    let target = preview.target()?;
+    preview.guard_build(cwd)?;
+    println!("==> {}", executable::BUILD_COMMAND);
+    let (build, fresh) = executable::Scratch::build(cwd)?;
+    let handoff = serde_json::to_vec(&executable::FinishHandoff::new(target, &fresh)?)?;
+    preview.install(cwd, &fresh)?;
+    println!("==> verified PATH executable: {}", target.path.display());
+    let old_exe_leftovers = if cfg!(windows) {
+        sweep_stale_staging(&target.resolved, &preview.cargo_bin);
+        sweep_stale_old_exes(&preview.cargo_bin, &target.resolved)
     } else {
         Vec::new()
     };
-
-    // 1. Rebuild + install. Stream cargo's own output; abort on failure
-    //    rather than half-upgrade. On a Windows staged run the original
-    //    process may still be releasing its image lock for a few ms, so
-    //    retry: cargo's incremental cache makes a retry cheap (a lock
-    //    failure skips compile entirely and just re-attempts the move).
-    //    On Windows, `cargo_install_with_retry` also unconditionally
-    //    renames aside an existing destination before the first attempt
-    //    — the fix for a SECOND, unrelated memhub process (not this
-    //    orchestrator) holding it open, which retrying alone cannot
-    //    resolve.
-    println!("==> cargo install --path . --force --locked");
-    let renamed_old = cargo_install_with_retry(cwd, args.staged, &cargo_bin)?;
-    if let Some(old) = renamed_old {
-        println!(
-            "==> windows: install destination was in use by another \
-             process; renamed aside -> {} (reclaimed on a later upgrade \
-             once nothing has it open)",
-            old.display()
-        );
-        old_exe_leftovers.push(old);
-    }
-    println!("    installed -> {}", cargo_bin.display());
-
-    // 2. One-time, order-independent PATH-shadow fix (closes task 39).
-    //    Degrade an IO failure to a warning rather than aborting: the new
-    //    binary is already installed by this point, so a failed shadow
-    //    repoint must not fail the whole upgrade (U7). Same never-fatal
-    //    posture as the skill resync and registry writes below.
-    let outcome = shadow_or_warn(fix_path_shadow(&cargo_bin, args.yes));
-    if outcome.warn {
-        println!("==> PATH: warning: {}", outcome.message);
-    } else {
-        println!("==> PATH: {}", outcome.message);
-    }
 
     // 3. Resync installed agent skill wrappers from templates/ (decision
     //    97). Additive, idempotent, best-effort — never fatal. Done here
@@ -772,32 +500,24 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
     //     `target/` (Cargo never GCs old hashes; memhub's bundled ONNX
     //     models make each stale artifact ~1 GB). Best-effort and never
     //     fatal — same posture as the skill resync and registry writes.
-    if args.no_gc {
-        println!("==> target gc: skipped (--no-gc)");
+    if let Some(reason) = gc_skip_reason(cwd, args, preview) {
+        println!("==> target gc: skipped ({reason})");
     } else {
-        match crate::commands::gc::run(cwd, false) {
+        // On Unix the temp sweep was only part of optional GC. On Windows
+        // the guarded sweep already ran above, even when --no-gc is set.
+        if !cfg!(windows) {
+            sweep_stale_staging(&target.resolved, &preview.cargo_bin);
+        }
+        match crate::commands::gc::run_for_upgrade(cwd, false) {
             Ok(out) => println!("==> target gc: {}", out.summary()),
             Err(e) => println!("==> target gc: skipped ({e})"),
         }
     }
 
-    // 4. Re-exec the freshly installed binary for the migrate + verify
-    //    pass so migrations run under NEW code. Use the explicit
-    //    cargo-bin path, not PATH — PATH may still resolve to a shadow
-    //    the user declined to fix.
-    //
-    //    This is intentionally NOT `staged_relaunch_command`: the
-    //    `--finish` child only migrates + verifies. The skill resync,
-    //    GC, and PATH-shadow fix have already run in THIS (orchestrate)
-    //    process, so `--no-gc` / `--no-skills` / `--yes` are irrelevant
-    //    to it by design. Only `--json` (output shape), `--also`
-    //    (extra roots to migrate), `--no-prune-scan` and `--no-hooks`
-    //    carry into the finish phase. The hook install runs THERE, under
-    //    the new binary, so a first upgrade from a binary that predates it
-    //    still installs it.
-    //    Do not "unify" this with the staged helper — the flag sets
-    //    differ on purpose.
-    let mut child = finish_command(&cargo_bin, cwd, args);
+    // Launch the private build, not the PATH name that may have changed
+    // since installation. The child rechecks PATH before opening databases.
+    // It doesn't resync skills, run GC, or prompt, so those flags stay here.
+    let mut child = finish_command(&fresh, cwd, args);
     if let Ok(js) = serde_json::to_string(&resync.agents) {
         child.env(SKILLS_ENV, js);
     }
@@ -813,31 +533,52 @@ fn orchestrate_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
             child.env(OLD_EXE_ENV, js);
         }
     }
-    let code = child
-        .status()
-        .map_err(|e| MemhubError::ExternalCommand {
-            command: format!("{} upgrade --finish", cargo_bin.display()),
-            stderr: format!("could not re-exec freshly installed binary ({e})"),
-        })?
+    let mut child = child.spawn().map_err(|e| MemhubError::ExternalCommand {
+        command: format!("{} upgrade --finish", fresh.display()),
+        stderr: format!("could not launch the private fresh build ({e})"),
+    })?;
+    let sent = child
+        .stdin
+        .take()
+        .expect("piped finish stdin")
+        .write_all(&handoff);
+    let status = child.wait()?;
+    sent?;
+    let code = status
         .code()
         // A signal-killed child (`.code()` is None on Unix when it died to
         // a signal) must NOT read as success — map the unknown to failure
         // rather than 0 (F6).
         .unwrap_or(1);
+    drop(build);
     std::process::exit(code);
+}
+
+fn gc_skip_reason(
+    cwd: &Path,
+    args: &UpgradeArgs,
+    preview: &executable::Preview,
+) -> Option<&'static str> {
+    if args.no_gc {
+        return Some("--no-gc");
+    }
+    let Ok(target) = preview.target() else {
+        return Some("upgrade blocked");
+    };
+    crate::commands::gc::upgrade_skip_reason(cwd, &target.path, &preview.cargo_bin)
 }
 
 /// The `--finish` re-exec: `--json`, `--no-hooks`, `--no-prune-scan` and `--also`. Kept
 /// separate from [`staged_relaunch_command`] on purpose (see the comment
 /// at its call site in the orchestrate phase); a function so the
 /// forwarded flags are testable.
-fn finish_command(cargo_bin: &Path, cwd: &Path, args: &UpgradeArgs) -> Command {
-    let mut child = Command::new(cargo_bin);
+fn finish_command(executable: &Path, cwd: &Path, args: &UpgradeArgs) -> Command {
+    let mut child = Command::new(executable);
     child
         .arg("upgrade")
         .arg("--finish")
         .current_dir(cwd)
-        .stdin(Stdio::inherit())
+        .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     if args.json {
@@ -881,7 +622,7 @@ fn ensure_source_repo(cwd: &Path) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------
-// Phase 2: migrate + verify (freshly installed binary)
+// Phase 2: migrate + verify (private fresh build)
 // ---------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -927,9 +668,14 @@ pub fn known_projects_or_warn(warnings: &mut Vec<String>) -> Vec<db::registry::K
     }
 }
 
-fn finish_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
+fn finish_phase(cwd: &Path, args: &UpgradeArgs, handoff: &executable::FinishHandoff) -> Result<()> {
     let head = db::latest_schema_version().to_string();
     let mut warnings: Vec<String> = Vec::new();
+
+    if let Err(e) = handoff.verify(cwd) {
+        write_last_upgrade(UpgradeReportState::Failed, &e.to_string());
+        return Err(e);
+    }
 
     // Self-heal first: drop registry rows whose repo DB is gone
     // (deleted repos, vanished throwaway clones) so the table reflects
@@ -991,10 +737,7 @@ fn finish_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
         .unwrap_or_default();
     // First-run adoption notice flag (set by the orchestrate phase).
     let first_run = std::env::var(FIRSTRUN_ENV).ok().as_deref() == Some("1");
-    // Windows only: leftover `.old-*` install destinations (renamed
-    // aside this run, or still left over from an earlier one) — see the
-    // module-level "Windows locked destination" doc. Absent/unparseable
-    // (e.g. Unix, or `--finish` invoked directly) => nothing to report.
+    // Windows only: legacy `.old-*` install destinations still on disk.
     let old_exe_leftovers: Vec<String> = std::env::var(OLD_EXE_ENV)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -1003,8 +746,8 @@ fn finish_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
     // Best-effort audit-md nag (Wave 2 C7, issue #33): unlike the skill
     // resync/gc above, this needs no old-vs-new-binary IPC — it's a
     // read-only lint over `cwd`'s own CLAUDE.md/AGENTS.md with no schema
-    // dependency, so it runs directly here under the freshly installed
-    // binary (the same reasoning migrate + verify already run here).
+    // dependency, so it runs directly here under the private fresh build
+    // (the same reasoning migrate + verify already run here).
     let audit_nag = check_audit_md(cwd);
 
     // Once-per-machine, like the skill resync, but run here under the NEW
@@ -1072,6 +815,7 @@ fn finish_phase(cwd: &Path, args: &UpgradeArgs) -> Result<()> {
     );
 
     if ok {
+        println!("Restart running hosts and memhub servers to load the upgraded executable.");
         println!("memhub upgrade: SUCCESS — {summary}");
     } else {
         println!("memhub upgrade: FAILED — {summary}");
@@ -1481,191 +1225,12 @@ fn smoke(root: &Path) -> Result<()> {
 // PATH-shadow fix (order-independent; closes task 39)
 // ---------------------------------------------------------------------
 
-/// The mechanism `relink` actually used. Symlinks are preferred, but on
-/// Windows they need privilege, so a copy is the honest fallback — and the
-/// message must say "copy", not lie and claim "symlink" (U6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkKind {
-    Symlink,
-    // Only constructed in relink()'s #[cfg(windows)] arm, so a non-Windows
-    // lib build never constructs it — silence the resulting dead-code lint.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    Copy,
-}
-
-impl LinkKind {
-    fn word(self) -> &'static str {
-        match self {
-            LinkKind::Symlink => "symlink",
-            LinkKind::Copy => "copy",
-        }
-    }
-}
-
-struct ShadowOutcome {
-    message: String,
-    /// True when this outcome is a degraded IO failure (U7) surfaced as a
-    /// warning rather than a successful result. The upgrade continues.
-    warn: bool,
-}
-
-impl ShadowOutcome {
-    fn msg(s: impl Into<String>) -> Self {
-        Self {
-            message: s.into(),
-            warn: false,
-        }
-    }
-
-    fn warn(s: impl Into<String>) -> Self {
-        Self {
-            message: s.into(),
-            warn: true,
-        }
-    }
-}
-
-/// `relink` succeeded — describe replacing a stale copied binary, naming
-/// the **actual** mechanism used (task 39 fix + U6 honesty).
-fn stale_replaced_msg(cargo_bin: &Path, kind: LinkKind) -> String {
-    format!(
-        "replaced stale ~/.local/bin/memhub with {} -> {} (task 39 fixed)",
-        kind.word(),
-        cargo_bin.display()
-    )
-}
-
-/// `relink` succeeded — describe repointing an existing symlink, naming
-/// the mechanism actually used (a Windows fallback repoint is a copy).
-fn repointed_msg(cargo_bin: &Path, kind: LinkKind) -> String {
-    format!(
-        "repointed ~/.local/bin/memhub -> {} ({})",
-        cargo_bin.display(),
-        kind.word()
-    )
-}
-
-/// Degrade a PATH-shadow fix failure to a warning outcome (U7). The new
-/// binary is already installed before the shadow step runs, so an IO
-/// failure here must be reported, not aborted. Pure `Result ->
-/// ShadowOutcome` so the degrade is unit-testable without provoking a real
-/// filesystem error.
-fn shadow_or_warn(res: Result<ShadowOutcome>) -> ShadowOutcome {
-    match res {
-        Ok(outcome) => outcome,
-        Err(e) => ShadowOutcome::warn(format!(
-            "shadow fix skipped ({e}); the new binary is installed — if \
-             ~/.local/bin/memhub shadows it, repoint it manually: \
-             ln -sf ~/.cargo/bin/memhub ~/.local/bin/memhub"
-        )),
-    }
-}
-
-/// If `~/.local/bin/memhub` shadows the cargo bin on PATH, make it a
-/// symlink to the cargo bin **once** so every future `cargo install`
-/// takes effect with no manual `cp`. Idempotent. A regular-file shadow
-/// is the task-39 bug; replacing it is confirmed unless `--yes`.
-fn fix_path_shadow(cargo_bin: &Path, yes: bool) -> Result<ShadowOutcome> {
-    let shadow = local_bin_shadow()?;
-    let meta = match std::fs::symlink_metadata(&shadow) {
-        Ok(m) => m,
-        Err(_) => {
-            return Ok(ShadowOutcome::msg(
-                "no ~/.local/bin/memhub shadow; ~/.cargo/bin is canonical",
-            ));
-        }
-    };
-
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(&shadow).unwrap_or_default();
-        let resolved = if target.is_absolute() {
-            target.clone()
-        } else {
-            shadow
-                .parent()
-                .map(|p| p.join(&target))
-                .unwrap_or_else(|| target.clone())
-        };
-        if same_file(&resolved, cargo_bin) {
-            return Ok(ShadowOutcome::msg(format!(
-                "~/.local/bin/memhub already -> {} (ok)",
-                cargo_bin.display()
-            )));
-        }
-        if !confirm(
-            &format!(
-                "~/.local/bin/memhub is a symlink to {} (not the cargo bin). \
-                 Repoint it to {}?",
-                resolved.display(),
-                cargo_bin.display()
-            ),
-            yes,
-        ) {
-            return Ok(ShadowOutcome::msg(format!(
-                "left ~/.local/bin/memhub -> {} unchanged; to fix manually: ln -sf {} {}",
-                resolved.display(),
-                cargo_bin.display(),
-                shadow.display()
-            )));
-        }
-        let kind = relink(cargo_bin, &shadow)?;
-        return Ok(ShadowOutcome::msg(repointed_msg(cargo_bin, kind)));
-    }
-
-    // Regular file: the stale-binary shadow (task 39 root cause).
-    if !confirm(
-        &format!(
-            "~/.local/bin/memhub is a stale copied binary shadowing {}. \
-             Replace it with a symlink so future installs take effect?",
-            cargo_bin.display()
-        ),
-        yes,
-    ) {
-        return Ok(ShadowOutcome::msg(format!(
-            "stale ~/.local/bin/memhub left in place; to fix manually: ln -sf {} {}",
-            cargo_bin.display(),
-            shadow.display()
-        )));
-    }
-    let kind = relink(cargo_bin, &shadow)?;
-    Ok(ShadowOutcome::msg(stale_replaced_msg(cargo_bin, kind)))
-}
-
-/// Point `shadow` at `cargo_bin`, returning the **mechanism actually
-/// used** so the caller reports the truth (U6). Prefers a symlink; on
-/// Windows, where symlinks need privilege, falls back to a copy — and says
-/// so, instead of the old code's flat (often false) "symlink" claim.
-fn relink(cargo_bin: &Path, shadow: &Path) -> Result<LinkKind> {
-    if let Some(parent) = shadow.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let _ = std::fs::remove_file(shadow);
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(cargo_bin, shadow)?;
-        Ok(LinkKind::Symlink)
-    }
-    #[cfg(windows)]
-    {
-        match std::os::windows::fs::symlink_file(cargo_bin, shadow) {
-            Ok(()) => Ok(LinkKind::Symlink),
-            Err(_) => {
-                // Symlinks need privilege on Windows; a copy is the boring
-                // fallback (re-run `memhub upgrade` after each install).
-                std::fs::copy(cargo_bin, shadow)?;
-                Ok(LinkKind::Copy)
-            }
-        }
-    }
-}
-
 fn confirm(prompt: &str, yes: bool) -> bool {
     if yes {
         return true;
     }
     if !std::io::stdin().is_terminal() {
-        // Non-interactive and not pre-authorized: never silently
-        // clobber. The caller surfaces the manual command instead.
+        // Non-interactive and not pre-authorized: do not replace anything.
         return false;
     }
     print!("{prompt} [y/N] ");
@@ -1681,7 +1246,15 @@ fn confirm(prompt: &str, yes: bool) -> bool {
 // Dry run
 // ---------------------------------------------------------------------
 
-fn dry_run_report(cwd: &Path, args: &UpgradeArgs, cargo_bin: &Path) -> Result<()> {
+fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview) -> Result<()> {
+    // Only a real run asks Cargo about its output layout.
+    let build_if_clear = preview
+        .target()
+        .is_ok()
+        .then_some(executable::BUILD_COMMAND);
+    let build_preflight = build_if_clear.map(|_| {
+        "Cargo build layout check pending; a real run checks for output overlap before building"
+    });
     let head = db::latest_schema_version().to_string();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -1748,7 +1321,6 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, cargo_bin: &Path) -> Result<()
     };
 
     let would_prune = db::registry::dead_roots().map(|d| d.len()).unwrap_or(0);
-    let shadow_state = describe_shadow(cargo_bin)?;
     let resync = if args.no_skills {
         ResyncReport::skipped_all("--no-skills")
     } else {
@@ -1768,9 +1340,16 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, cargo_bin: &Path) -> Result<()
             "{}",
             json!({
                 "dry_run": true,
-                "would_run": "cargo install --path . --force --locked",
+                "would_run": null,
+                "build_if_preflight_passes": build_if_clear,
+                "build_preflight": build_preflight,
                 "head_schema": head,
-                "path_shadow": shadow_state,
+                "path_shadow": preview.state(),
+                "cargo_destination": preview.cargo_bin,
+                "path_executable": preview.selected.as_ref().map(|s| &s.path),
+                "resolved_path_executable": preview.selected.as_ref().map(|s| &s.resolved),
+                "needs_path_approval": preview.needs_approval(),
+                "conflicting_windows_paths": preview.conflicting_windows_paths,
                 "would_prune": would_prune,
                 // `would_fill`: the embedding fill would run here;
                 // `lacking_embeddings`: rows with no active-model vector,
@@ -1815,16 +1394,22 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, cargo_bin: &Path) -> Result<()
         return Ok(());
     }
 
-    println!("memhub upgrade --dry-run (no changes made)");
-    if cfg!(windows) && current_exe_in_conflict_set(cwd) {
+    println!("memhub upgrade --dry-run (no executable replacement or database migrations)");
+    if cfg!(windows)
+        && preview
+            .target()
+            .is_ok_and(|target| target.is_running().unwrap_or(true))
+    {
         println!(
             "  windows:      a real run would relaunch a staged %TEMP% \
              copy (auto if a TTY is attached, else needs --allow-self-stage)"
         );
     }
-    println!("  would run:    cargo install --path . --force --locked");
-    println!("  install ->    {}", cargo_bin.display());
-    println!("  PATH shadow:  {shadow_state}");
+    preview.print();
+    if let (Some(preflight), Some(build)) = (build_preflight, build_if_clear) {
+        println!("  preflight:    {preflight}");
+        println!("  build if clear: {build}");
+    }
     println!("  head schema:  {head}");
     if would_prune > 0 {
         println!("  would prune:  {would_prune} stale registry entries (repo gone)");
@@ -1870,10 +1455,10 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, cargo_bin: &Path) -> Result<()
     for w in &warnings {
         println!("  warning:      {w}");
     }
-    if args.no_gc {
-        println!("  target gc:    skipped (--no-gc)");
+    if let Some(reason) = gc_skip_reason(cwd, args, preview) {
+        println!("  target gc:    skipped ({reason})");
     } else {
-        match crate::commands::gc::run(cwd, true) {
+        match crate::commands::gc::run_for_upgrade(cwd, true) {
             Ok(out) => println!("  target gc:    {}", out.summary()),
             Err(e) => println!("  target gc:    skipped ({e})"),
         }
@@ -1941,34 +1526,6 @@ fn fill_note(fill: FillPreview) -> String {
     }
 }
 
-fn describe_shadow(cargo_bin: &Path) -> Result<String> {
-    let shadow = local_bin_shadow()?;
-    let Ok(meta) = std::fs::symlink_metadata(&shadow) else {
-        return Ok("none (cargo bin is canonical)".to_string());
-    };
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(&shadow).unwrap_or_default();
-        let resolved = if target.is_absolute() {
-            target.clone()
-        } else {
-            shadow
-                .parent()
-                .map(|p| p.join(&target))
-                .unwrap_or_else(|| target.clone())
-        };
-        if same_file(&resolved, cargo_bin) {
-            Ok("symlink -> cargo bin (ok)".to_string())
-        } else {
-            Ok(format!(
-                "symlink -> {} (would repoint to cargo bin)",
-                resolved.display()
-            ))
-        }
-    } else {
-        Ok("stale copied binary (would replace with symlink — task 39)".to_string())
-    }
-}
-
 // ---------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------
@@ -2023,9 +1580,7 @@ fn emit(
                 "resync_orphans": orphans,
                 "resync_orphan_remediation": (!orphans.is_empty())
                     .then_some(ORPHAN_REMEDIATION),
-                // Windows only: `.old-*` install destinations renamed
-                // aside (this run or an earlier one) that still exist —
-                // reclaimed on a later run once nothing has them open.
+                // Windows only: legacy `.old-*` installs still on disk.
                 "old_install_leftovers": old_exe_leftovers,
                 // Retired-channel cleanup (audit C5 / task 119): stale
                 // `sync_md`-generated AGENTS.md/CLAUDE.md twins under
@@ -2040,8 +1595,7 @@ fn emit(
                 "retired_settings": retired,
                 "prune_scan": prune_scans,
                 // Degrade warnings (U7): recoverable problems that did NOT
-                // abort the upgrade (e.g. a corrupt registry, a shadow-fix
-                // IO error).
+                // abort the upgrade (e.g. a corrupt registry).
                 "warnings": warnings,
                 // First-run adoption notice (U6): true when memhub left a
                 // pre-existing, unverifiable file untouched on an empty
@@ -2986,7 +2540,7 @@ impl AuditNag {
 /// Best-effort: any `Err` from the audit (e.g. `.memhub` not
 /// discoverable from `cwd`, config unreadable) becomes
 /// `AuditNagStatus::Warn` rather than propagating — same "never fatal"
-/// posture as `sync_skills` / `crate::commands::gc::run` above. Always
+/// posture as `sync_skills` / `crate::commands::gc::run_for_upgrade` above. Always
 /// calls with `strict = false`; the exit-code escalation `--strict`
 /// provides is irrelevant here, only `findings` is read.
 pub fn check_audit_md(cwd: &Path) -> AuditNag {
@@ -3009,18 +2563,11 @@ fn bin_name() -> &'static str {
     }
 }
 
-fn cargo_bin_path() -> Result<PathBuf> {
-    if let Some(h) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(h).join("bin").join(bin_name()));
-    }
-    Ok(db::home_dir()?.join(".cargo").join("bin").join(bin_name()))
-}
-
 /// Parse a cargo config file's `[install] root = "..."` (the only key
 /// this reads), tolerating any other shape (missing table, missing key,
 /// non-string value, invalid TOML) as "not set" rather than an error —
-/// this is best-effort detection layered on top of `cargo_bin_path`'s
-/// assumption, not a config parser memhub owns or must fully validate.
+/// this is best-effort detection layered on top of the default Cargo
+/// destination, not a config parser memhub owns or must fully validate.
 fn parse_install_root_toml(text: &str) -> Option<String> {
     let value: toml::Value = toml::from_str(text).ok()?;
     value
@@ -3030,9 +2577,8 @@ fn parse_install_root_toml(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `install.root`, if set, from whichever of cargo's two config file
-/// names (`config.toml` takes precedence over the legacy `config`, same
-/// as cargo itself) exists directly inside `config_dir`.
+/// Look for a configured `install.root` in either Cargo config filename
+/// directly inside `config_dir`. This guard is not a Cargo config merge.
 fn read_install_root_from_config_dir(config_dir: &Path) -> Option<String> {
     for name in ["config.toml", "config"] {
         if let Ok(text) = std::fs::read_to_string(config_dir.join(name))
@@ -3068,39 +2614,18 @@ fn find_install_root_override(cwd: &Path, cargo_home: &Path) -> Option<(String, 
     })
 }
 
-/// Whole-picture check used by `orchestrate_phase` before it touches
-/// anything: does some cargo configuration override the install
-/// destination `cargo_bin_path` assumes ($CARGO_HOME/bin, or
-/// ~/.cargo/bin when `CARGO_HOME` is unset)? `CARGO_INSTALL_ROOT` (env,
-/// cargo's own highest-precedence override) is checked first, then
-/// cargo config `install.root` via `find_install_root_override`. Either
-/// one redirects `cargo install`'s actual destination somewhere
-/// `cargo_bin_path` never looks — so the `--finish` re-exec in
-/// `orchestrate_phase` (which uses the `cargo_bin_path()` value
-/// verbatim, not a PATH lookup, precisely to dodge PATH shadows) would
-/// silently re-exec whatever STALE binary is already sitting at that
-/// assumed path instead of the one `cargo install` just built, running
-/// migrate + verify under old code. `None` means nothing overrides the
-/// default and `cargo_bin_path()` can be trusted.
-fn install_root_override(cwd: &Path) -> Option<String> {
+/// Preserve the refusal to preview an assumed Cargo destination when an
+/// override redirects ordinary Cargo installs elsewhere.
+fn install_root_override(cwd: &Path, cargo_home: &Path) -> Option<String> {
     if let Some(v) = std::env::var_os("CARGO_INSTALL_ROOT").filter(|s| !s.is_empty()) {
         return Some(format!("CARGO_INSTALL_ROOT={}", PathBuf::from(v).display()));
     }
-    let cargo_home = match std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-        Some(h) => PathBuf::from(h),
-        None => match db::home_dir() {
-            Ok(h) => h.join(".cargo"),
-            Err(_) => return None,
-        },
-    };
-    find_install_root_override(cwd, &cargo_home)
+    find_install_root_override(cwd, cargo_home)
         .map(|(root, source)| format!("install.root={root} (from {source})"))
 }
 
-fn local_bin_shadow() -> Result<PathBuf> {
-    Ok(db::home_dir()?.join(".local").join("bin").join(bin_name()))
-}
-
+// This path comparison is for the prune report's repo-root check, not
+// executable identity (which must also recognize hard links).
 fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -3125,96 +2650,18 @@ fn abbrev(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    // Decision matrix for the Windows self-replace gate. The five-arg
-    // tuple is (is_windows, staged, dry_run, in_conflict, interactive,
-    // allow_self_stage) -> expected.
     #[test]
-    fn unix_never_stages() {
-        // No combination on a non-Windows host should ever stage.
-        for &staged in &[false, true] {
-            for &dry in &[false, true] {
-                for &conflict in &[false, true] {
-                    for &tty in &[false, true] {
-                        for &allow in &[false, true] {
-                            assert_eq!(
-                                stage_decision(false, staged, dry, conflict, tty, allow),
-                                StageDecision::Orchestrate,
-                                "unix must orchestrate (staged={staged} dry={dry} \
-                                 conflict={conflict} tty={tty} allow={allow})"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn windows_staged_child_orchestrates() {
-        // The relaunched copy carries --staged and must not re-stage,
-        // even though its invocation still looks in-conflict.
+    fn windows_self_replacement_requires_consent_to_stage_without_a_tty() {
         assert_eq!(
-            stage_decision(true, true, false, true, true, false),
+            stage_decision(false, false, false),
             StageDecision::Orchestrate
         );
-    }
-
-    #[test]
-    fn windows_dry_run_never_stages() {
         assert_eq!(
-            stage_decision(true, false, true, true, true, true),
-            StageDecision::Orchestrate
-        );
-    }
-
-    #[test]
-    fn windows_safe_image_orchestrates_directly() {
-        // current_exe not in cargo's conflict set (e.g. already a temp
-        // shim, or run from an arbitrary path) => no staging needed.
-        assert_eq!(
-            stage_decision(true, false, false, false, false, false),
-            StageDecision::Orchestrate
-        );
-    }
-
-    #[test]
-    fn windows_interactive_in_conflict_auto_stages() {
-        assert_eq!(
-            stage_decision(true, false, false, true, true, false),
-            StageDecision::Stage
-        );
-    }
-
-    #[test]
-    fn windows_noninteractive_in_conflict_refuses_without_flag() {
-        assert_eq!(
-            stage_decision(true, false, false, true, false, false),
+            stage_decision(true, false, false),
             StageDecision::RefuseNeedsFlag
         );
-    }
-
-    #[test]
-    fn windows_noninteractive_in_conflict_stages_with_flag() {
-        assert_eq!(
-            stage_decision(true, false, false, true, false, true),
-            StageDecision::Stage
-        );
-    }
-
-    #[test]
-    fn conflict_set_membership_matches_build_and_cargo_bin() {
-        let cwd = std::env::temp_dir();
-        let set = conflict_set(&cwd);
-        let target_release = cwd.join("target").join("release").join(bin_name());
-        assert!(
-            path_in_conflict_set(&target_release, &set),
-            "the source repo's target/release binary is a conflict target"
-        );
-        let elsewhere = cwd.join("definitely-not-memhub-xyz");
-        assert!(
-            !path_in_conflict_set(&elsewhere, &set),
-            "an unrelated path is not in the conflict set"
-        );
+        assert_eq!(stage_decision(true, true, false), StageDecision::Stage);
+        assert_eq!(stage_decision(true, false, true), StageDecision::Stage);
     }
 
     /// `UpgradeArgs` has no `Default` (it is only ever built by the CLI
@@ -3352,82 +2799,6 @@ mod tests {
         assert_eq!(pa, fa, "primary and fallback staged argv diverged");
     }
 
-    // --- U6: relink mechanism honesty --------------------------------
-
-    #[test]
-    fn link_kind_word_is_honest() {
-        assert_eq!(LinkKind::Symlink.word(), "symlink");
-        assert_eq!(LinkKind::Copy.word(), "copy");
-    }
-
-    #[test]
-    fn stale_replace_message_names_the_real_mechanism() {
-        // The exact bug being fixed: the copy fallback used to print
-        // "symlink". The message must now match reality.
-        let bin = Path::new("/home/u/.cargo/bin/memhub");
-        assert!(
-            stale_replaced_msg(bin, LinkKind::Symlink).contains("with symlink"),
-            "a real symlink should say symlink"
-        );
-        let copied = stale_replaced_msg(bin, LinkKind::Copy);
-        assert!(copied.contains("with copy"), "{copied}");
-        assert!(
-            !copied.contains("symlink"),
-            "a copy fallback must NOT claim symlink: {copied}"
-        );
-    }
-
-    #[test]
-    fn repoint_message_names_the_real_mechanism() {
-        let bin = Path::new("/home/u/.cargo/bin/memhub");
-        assert!(repointed_msg(bin, LinkKind::Symlink).contains("(symlink)"));
-        let copied = repointed_msg(bin, LinkKind::Copy);
-        assert!(copied.contains("(copy)"), "{copied}");
-        assert!(!copied.contains("symlink"), "{copied}");
-    }
-
-    #[test]
-    fn relink_returns_the_mechanism_it_used() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cargo_bin = dir.path().join("memhub-bin");
-        std::fs::write(&cargo_bin, b"#!/bin/sh\n").expect("write bin");
-        // Parent dir intentionally does not exist yet: relink must create it.
-        let shadow = dir.path().join("nested").join("memhub");
-        let kind = relink(&cargo_bin, &shadow).expect("relink");
-        assert!(
-            shadow.exists(),
-            "relink must create the shadow at {shadow:?}"
-        );
-        #[cfg(unix)]
-        assert_eq!(kind, LinkKind::Symlink, "unix always symlinks");
-        // On Windows the result is Symlink or Copy depending on privilege;
-        // either way relink reports what it actually did.
-        let _ = kind;
-    }
-
-    // --- U7: PATH-shadow IO error degrades, never aborts -------------
-
-    #[test]
-    fn shadow_or_warn_degrades_errors_to_a_warning() {
-        let degraded = shadow_or_warn(Err(MemhubError::InvalidInput("disk full".to_string())));
-        assert!(
-            degraded.warn,
-            "an error must produce a warn outcome, not abort"
-        );
-        assert!(
-            degraded.message.contains("skipped") && degraded.message.contains("disk full"),
-            "the warning must explain what was skipped and why: {}",
-            degraded.message
-        );
-    }
-
-    #[test]
-    fn shadow_or_warn_passes_success_through() {
-        let ok = shadow_or_warn(Ok(ShadowOutcome::msg("all good")));
-        assert!(!ok.warn);
-        assert_eq!(ok.message, "all good");
-    }
-
     // --- U6: protected reporting is loud and honest (REQUIRED 1a/1c) --
 
     #[test]
@@ -3466,287 +2837,17 @@ mod tests {
         assert!(!s.line().contains("untouched"));
     }
 
-    // --- Windows locked-destination rename-aside ---------------------
-
     #[test]
-    fn old_exe_name_uses_bin_name_and_stamp() {
-        let name = old_exe_name(1720900123456);
-        assert!(
-            name.starts_with(bin_name()),
-            "expected {name} to start with {}",
-            bin_name()
-        );
-        assert!(name.ends_with(".old-1720900123456"), "{name}");
-    }
-
-    #[test]
-    fn is_old_exe_name_matches_only_the_rename_aside_pattern() {
-        let ours = old_exe_name(1);
-        assert!(is_old_exe_name(&ours), "{ours}");
-        // The manual workaround's leftover from the 2026-07-13 incident
-        // uses a non-numeric suffix; the predicate must not care what
-        // follows the prefix, only that it's there.
-        assert!(is_old_exe_name(&format!(
-            "{}upgrade-20260713",
-            old_exe_prefix()
-        )));
-        // The bare install destination is not itself a leftover.
-        assert!(!is_old_exe_name(bin_name()));
-        // A different sweep's prefix (the staged %TEMP% shim) must never
-        // be picked up by this predicate — the two sweeps must not
-        // collide.
-        assert!(!is_old_exe_name("memhub-upgrade-1234-5678.exe"));
-        assert!(!is_old_exe_name("somethingelse.old-1"));
-    }
-
-    #[test]
-    fn rename_locked_dest_aside_is_noop_when_destination_absent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("does-not-exist.exe");
-        assert_eq!(rename_locked_dest_aside(&dest), None);
-    }
-
-    #[test]
-    fn rename_locked_dest_aside_renames_an_existing_destination() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join(bin_name());
-        std::fs::write(&dest, b"fake binary").expect("write dest");
-
-        let old = rename_locked_dest_aside(&dest).expect("rename should happen");
-
-        assert!(!dest.exists(), "original destination must be gone");
-        assert!(old.exists(), "renamed-aside file must exist");
-        assert_eq!(old.parent(), Some(dir.path()));
-        let name = old.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(is_old_exe_name(&name), "{name}");
-        assert_eq!(
-            std::fs::read(&old).unwrap(),
-            b"fake binary",
-            "rename must preserve contents, not truncate/recreate"
-        );
-    }
-
-    #[test]
-    fn sweep_stale_old_exes_removes_matches_and_leaves_others() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join(bin_name());
-        // Two stale renamed-aside files from earlier runs...
-        std::fs::write(dir.path().join(old_exe_name(1)), b"a").unwrap();
-        std::fs::write(dir.path().join(old_exe_name(2)), b"b").unwrap();
-        // ...and files the sweep must never touch: the live destination,
-        // an unrelated file, and a staged-shim leftover (swept
-        // separately by `sweep_stale_staging`).
-        std::fs::write(&dest, b"live").unwrap();
-        std::fs::write(dir.path().join("unrelated.txt"), b"c").unwrap();
-        std::fs::write(dir.path().join("memhub-upgrade-1-2.exe"), b"d").unwrap();
-
-        let leftover = sweep_stale_old_exes(&dest);
-
-        assert!(
-            leftover.is_empty(),
-            "nothing here is actually locked; sweep should reclaim it all: {leftover:?}"
-        );
-        assert!(!dir.path().join(old_exe_name(1)).exists());
-        assert!(!dir.path().join(old_exe_name(2)).exists());
-        assert!(dest.exists(), "the live destination must be left alone");
-        assert!(dir.path().join("unrelated.txt").exists());
-        assert!(
-            dir.path().join("memhub-upgrade-1-2.exe").exists(),
-            "the staged-shim prefix belongs to a different sweep"
-        );
-    }
-
-    #[test]
-    fn sweep_stale_old_exes_on_missing_dir_returns_empty() {
-        let dest = std::env::temp_dir()
-            .join("memhub-upgrade-tests-definitely-absent-dir-xyz")
-            .join(bin_name());
-        assert_eq!(sweep_stale_old_exes(&dest), Vec::<PathBuf>::new());
-    }
-
-    // --- issue #122: restore the aside copy on a failed install ------
-
-    #[test]
-    fn install_failed_after_retries_without_rename_aside_stays_terse() {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn sweep_stale_old_exes_preserves_the_selected_target() {
+        let dir = tempfile::tempdir().unwrap();
         let cargo_bin = dir.path().join(bin_name());
-        let err = install_failed_after_retries(&cargo_bin, None, 1);
-        let msg = err.to_string();
-        assert!(msg.contains("failed after 1 attempt"), "{msg}");
-        assert!(
-            !msg.contains("restore"),
-            "nothing was renamed aside; must not talk about restoring: {msg}"
-        );
-    }
-
-    #[test]
-    fn install_failed_after_retries_restores_the_aside_copy() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cargo_bin = dir.path().join(bin_name());
-        let old = dir.path().join(old_exe_name(1));
-        std::fs::write(&old, b"prior working binary").unwrap();
-
-        let err = install_failed_after_retries(&cargo_bin, Some(old.clone()), 3);
-
-        assert!(
-            cargo_bin.exists(),
-            "the prior binary must be back at the install destination"
-        );
-        assert!(!old.exists(), "the aside copy must be gone, moved back");
-        assert_eq!(std::fs::read(&cargo_bin).unwrap(), b"prior working binary");
-        let msg = err.to_string();
-        assert!(msg.contains("restored"), "{msg}");
-        assert!(msg.contains(&cargo_bin.display().to_string()), "{msg}");
-    }
-
-    #[test]
-    fn install_failed_after_retries_reports_manual_command_when_restore_fails() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cargo_bin = dir.path().join(bin_name());
-        // The aside path does not exist, so the restore rename must fail —
-        // simulating it having vanished out from under this run.
-        let old = dir.path().join(old_exe_name(1));
-
-        let err = install_failed_after_retries(&cargo_bin, Some(old.clone()), 1);
-
-        assert!(
-            !cargo_bin.exists(),
-            "nothing to restore from, so still absent"
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("could NOT be restored") || msg.contains("could not be restored"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains(&old.display().to_string())
-                && msg.contains(&cargo_bin.display().to_string()),
-            "the exact aside path and destination must both be named so a human can \
-             restore it by hand: {msg}"
-        );
-        assert!(
-            msg.contains("mv ") || msg.contains("mv\""),
-            "must print the actual restore command, not just describe it: {msg}"
-        );
-    }
-
-    #[test]
-    fn cargo_install_with_retry_for_restores_aside_copy_on_build_failure() {
-        // A cwd with no Cargo.toml makes `cargo install --path .` fail
-        // immediately (no network, no real build) — a real, deterministic
-        // failed-build path, not a mocked one. `rename_aside = true` is
-        // forced explicitly (rather than gated on `cfg!(windows)`) so this
-        // exercises the Windows-only production behavior on any host,
-        // including this aarch64 Linux CI (see `cargo_install_with_retry_for`'s
-        // doc).
-        let src = tempfile::tempdir().expect("src tempdir");
-        let bin_dir = tempfile::tempdir().expect("bin tempdir");
-        let cargo_bin = bin_dir.path().join(bin_name());
-        std::fs::write(&cargo_bin, b"prior working binary").unwrap();
-
-        let result = cargo_install_with_retry_for(src.path(), false, &cargo_bin, true, "cargo");
-
-        assert!(
-            result.is_err(),
-            "cargo install against a dir with no Cargo.toml must fail"
-        );
-        assert!(
-            cargo_bin.exists(),
-            "the prior binary must be restored, not left renamed aside"
-        );
-        assert_eq!(
-            std::fs::read(&cargo_bin).unwrap(),
-            b"prior working binary",
-            "restore must not corrupt the prior binary's contents"
-        );
-        // No abandoned `.old-*` file left behind either.
-        let leftovers = sweep_stale_old_exes(&cargo_bin);
-        assert!(
-            leftovers.is_empty(),
-            "restore must not leave a renamed-aside file behind: {leftovers:?}"
-        );
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("restored"), "{msg}");
-    }
-
-    #[test]
-    fn cargo_install_with_retry_for_restores_aside_copy_when_cargo_cannot_launch() {
-        // The residual strand-path caught in #122's review round: a launch
-        // failure (`Command::new(cargo_program).status()` itself erroring,
-        // e.g. cargo not found) used to `?`-propagate straight out of the
-        // retry loop, BEFORE `install_failed_after_retries` was ever
-        // reached — so `renamed_old` was silently dropped with no restore
-        // and no printed recovery command, stranding the prior binary
-        // aside with nothing left on PATH. Point `cargo_program` at a path
-        // that cannot possibly spawn (deterministic, no PATH mutation, no
-        // network) to exercise exactly that branch.
-        let src = tempfile::tempdir().expect("src tempdir");
-        let bin_dir = tempfile::tempdir().expect("bin tempdir");
-        let cargo_bin = bin_dir.path().join(bin_name());
-        std::fs::write(&cargo_bin, b"prior working binary").unwrap();
-        let nonexistent_cargo = bin_dir
-            .path()
-            .join("definitely-not-a-real-cargo-binary-xyz");
-
-        let result = cargo_install_with_retry_for(
-            src.path(),
-            false,
-            &cargo_bin,
-            true,
-            nonexistent_cargo.to_str().expect("utf8 tempdir path"),
-        );
-
-        assert!(result.is_err(), "spawning a nonexistent program must fail");
-        assert!(
-            cargo_bin.exists(),
-            "the prior binary must be restored even when cargo itself never launched"
-        );
-        assert_eq!(
-            std::fs::read(&cargo_bin).unwrap(),
-            b"prior working binary",
-            "restore must not corrupt the prior binary's contents"
-        );
-        let leftovers = sweep_stale_old_exes(&cargo_bin);
-        assert!(
-            leftovers.is_empty(),
-            "restore must not leave a renamed-aside file behind: {leftovers:?}"
-        );
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("could not launch cargo"),
-            "must still name the original launch failure: {msg}"
-        );
-        assert!(msg.contains("restored"), "{msg}");
-    }
-
-    #[test]
-    fn install_failure_reports_manual_command_on_launch_failure_when_restore_fails() {
-        // Same launch-failure branch as above, but the aside copy is gone
-        // by the time restore is attempted, so the fallback manual-command
-        // message must fire here too, not only on the build-failure path.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cargo_bin = dir.path().join(bin_name());
-        let old = dir.path().join(old_exe_name(1)); // never created
-
-        let err = install_failure(
-            &cargo_bin,
-            Some(old.clone()),
-            "could not launch cargo (No such file or directory); is it on PATH?".to_string(),
-        );
-
-        assert!(!cargo_bin.exists());
-        let msg = err.to_string();
-        assert!(msg.contains("could not launch cargo"), "{msg}");
-        assert!(
-            msg.contains("could NOT be restored") || msg.contains("could not be restored"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains(&old.display().to_string())
-                && msg.contains(&cargo_bin.display().to_string()),
-            "{msg}"
-        );
-        assert!(msg.contains("mv "), "{msg}");
+        let stale = dir.path().join(format!("{}.old-1", bin_name()));
+        let active = dir.path().join(format!("{}.old-2", bin_name()));
+        std::fs::write(&stale, b"stale").unwrap();
+        std::fs::write(&active, b"active").unwrap();
+        assert!(sweep_stale_old_exes(&cargo_bin, &active.canonicalize().unwrap()).is_empty());
+        assert!(!stale.exists());
+        assert_eq!(std::fs::read(&active).unwrap(), b"active");
     }
 
     // --- issue #122: CARGO_INSTALL_ROOT / install.root divergence ----

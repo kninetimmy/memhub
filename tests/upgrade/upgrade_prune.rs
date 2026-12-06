@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use memhub::config::{ProjectConfig, RetrievalMode};
 use rusqlite::Connection;
@@ -36,7 +36,8 @@ impl Fixture {
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_memhub"))
+        let (mut child, _active) = crate::support::upgrade_test_command(args);
+        child
             .args(args)
             .current_dir(cwd)
             .env("HOME", &self.home)

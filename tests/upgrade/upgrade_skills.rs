@@ -16,7 +16,6 @@
 //! sibling tests in this shared harness binary.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use memhub::commands::upgrade::{SkillSync, SkillSyncStatus, sync_skills};
 use tempfile::tempdir;
@@ -518,7 +517,7 @@ fn hibernated_wrappers_are_reported_without_mutation() {
     }
 
     if !cfg!(feature = "metrics") {
-        let output = Command::new(env!("CARGO_BIN_EXE_memhub"))
+        let output = crate::support::upgrade_child()
             .args(["upgrade", "--dry-run", "--json", "--no-gc"])
             .current_dir(repo)
             .env("HOME", home.path())
@@ -548,7 +547,7 @@ fn hibernated_wrappers_are_reported_without_mutation() {
             "JSON must provide safe manual remediation: {json}"
         );
 
-        let output = Command::new(env!("CARGO_BIN_EXE_memhub"))
+        let output = crate::support::upgrade_child()
             .args(["upgrade", "--dry-run", "--no-gc"])
             .current_dir(repo)
             .env("HOME", home.path())

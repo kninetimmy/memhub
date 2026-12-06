@@ -1803,27 +1803,195 @@ recall.
 
 ## Machine-wide upgrade
 
-`memhub upgrade` (decision 96; resolves task 48, subsumes the
-recurring stale-PATH-binary problem) is the one dependable command to
-bring **every** memhub install on a machine to a coherent state after
-a code change — the binary on PATH, each known repo DB, the global
-store, and the installed agent skill wrappers — not just whichever
-repo you rebuilt from. Run it **from the memhub source repo**; it
-errors elsewhere.
+`memhub upgrade` (decision 96; resolves task 48) updates the binary on
+PATH, each known repo DB, the global store and installed agent skill
+wrappers, not just the repo you rebuilt from. Run it **from the memhub
+source repo**; it errors elsewhere.
 
-Flow: `cargo install --path . --force --locked` → one-time, order-independent
-PATH-shadow fix (a regular-file `~/.local/bin/memhub` shadowing
-`~/.cargo/bin/memhub` is replaced **once** with a symlink so future
-installs always take effect; already-a-symlink is an idempotent no-op;
-a non-symlink shadow is replaced only after a y/N confirm or `--yes`,
-otherwise the manual `ln -sf` is printed) → installed-skill resync
-(decision 97; below) → **re-exec the freshly installed binary** for the
-migrate+verify pass so migrations run under new code → session-start
-hook install (below; run by that re-exec'd binary) → per-instance
+Before #491, `cargo install --path . --force --locked` installed into Cargo's
+real bin first. A one-time PATH-shadow fix offered to turn a copied
+`~/.local/bin/memhub` into a symlink to Cargo's bin (falling back to
+a copy on Windows). A link already pointing to Cargo was a no-op, but
+upgrade offered to repoint an existing `~/.local/bin/memhub` symlink to
+Cargo if it pointed to another copy. Now upgrade leaves that link
+intact and, with approval, updates only the executable it points to.
+Declining the old fix printed `ln -sf`, and a failed fix was only a
+warning; the Cargo copy ran migrations either way. Before each Windows
+build the existing install destination was renamed aside, with a
+restore attempt on failure. Staged
+Windows runs tried Cargo up to three times with backoff; other runs tried once.
+Without a PATH match, upgrade still installed into Cargo's bin. It now
+refuses rather than creating an executable that PATH did not select.
+
+Now the preview shows the first `memhub` found on PATH and Cargo's
+destination, compared by filesystem identity (including hard links).
+`--dry-run` does not build, replace executables, or run migrations. The
+human heading used to say “no changes made”; it now states that there is
+no executable replacement or database migration. Registry discovery still
+opens the global SQLite store and can create a missing `known_projects`
+table in an older store. When the paths name different files, or Cargo's
+copy is absent, the user must confirm replacing the PATH executable or
+supply `--yes`. A real upgrade refused
+for lack of approval stops before building or opening databases.
+This rule applies to **every** PATH/Cargo mismatch, not just
+`~/.local/bin/memhub`. Only a recognized native Memhub file can be replaced.
+The native format check rules out scripts; the embedded Memhub CLI
+description is an additional check for an unrelated native program, not
+a signature or a guarantee that every compiled shim can be detected.
+On Windows, if the cmd (PATHEXT), PowerShell (which can see `.ps1`),
+and Git Bash (which can see an extensionless launcher) searches disagree,
+upgrade shows the possible paths and refuses even with `--yes`.
+The earlier Windows resolver substituted cmd's fallback when PATHEXT was
+unset, but PowerShell can still select a later `.ps1` instead of the
+earlier executable. Upgrade now refuses automatic selection when PATHEXT
+is unset or has no extensions, even with `--yes`. Set an explicit
+extension list in the invoking environment and retry the preview.
+Upgrade cannot assume that every shell interprets a relative, drive-relative,
+home-relative (`~\`), empty, quoted, or whitespace-padded PATH entry alike.
+It stops at such an entry unless each search already found its first
+match. Replace an earlier ambiguous entry with a fully qualified
+directory, without quotes or surrounding whitespace. Ordinary unquoted
+directories with spaces are supported. Shell aliases,
+functions, and cached shell resolutions are not inspected;
+check what your shell runs first, and select an unambiguous native Memhub
+on PATH. The default destination and global Cargo config use the same
+Cargo home: nonempty `CARGO_HOME` (relative to the working directory
+when not absolute), otherwise `.cargo` under Cargo's platform home.
+On Windows that is `USERPROFILE`, or the Windows profile folder if
+unset or empty, not Memhub's `HOME`-first database location. Custom
+Cargo install roots are still refused rather than guessing.
+
+Cargo still builds with the lockfile and its normal target cache, including
+the `build.rs` model assets under `OUT_DIR` (cold builds still need the
+assets). Only the install root is disposable. Before building, upgrade asks
+Cargo for its effective output layout offline. Earlier, Cargo could
+overwrite the selected build output before the guarded replacement. Now,
+if the PATH entry or Cargo destination overlaps release output, including
+aliases of the executable, upgrade refuses before running the build.
+Put a standalone copy on PATH and clear any overlapping Cargo alias.
+Build and replacement are now single attempts even on a staged run.
+Before #491, Cargo success alone was enough to install the build to its
+real bin, even for a target the host could not run. Now upgrade runs
+`--version` from the private build before replacing anything. It never
+launches a PATH candidate to identify it. If the host cannot run the private
+build, upgrade leaves the original executable in place and does not migrate.
+On Unix with a `noexec` temp filesystem, set `TMPDIR` to a private, writable
+directory on a filesystem that allows execution and retry.
+The build is staged beside the resolved PATH target, then renamed over
+it in one operation: a failed replacement also leaves the original
+in place. Existing symlinks are kept; replacing a hard-linked entry does
+not update its other names. A distinct Cargo copy is neither created nor
+updated. An already-linked PATH entry still needs no mismatch prompt when
+it resolves to the same Cargo file, and is not rewritten; its target is
+updated. Upgrade no longer rewrites Cargo's installed-package
+metadata. On Windows, `--allow-self-stage` still permits unattended
+self-relaunch (exit 3, result pending); it is not mismatch approval.
+Previously, `upgrade --staged` skipped another self-relaunch and ran
+without a parent preview. It still skips another relaunch, but now
+requires and rechecks the parent's approved preview before building.
+This restriction is specific to `upgrade --staged`, not other subcommands.
+Close hosts holding a lock if replacement fails; upgrade no longer moves
+locked images aside. The Windows sweeps of legacy `.old-*` install leftovers
+and stale temporary staging shims used to run before the build. The
+direct temp sweep ran at startup even on `--dry-run`. Both sweeps are
+still best-effort, but now run only after verified replacement, so
+preview and refusal do not remove either. The old sweeps could reclaim
+a backing file that matched their cleanup rules, including the target of
+a distinct Cargo symlink. Now both sweeps preserve the active executable,
+the Cargo destination, and any candidate whose file identity cannot be
+confirmed as distinct from both. That includes intermediate links whose
+names match the sweep and whose targets resolve to either executable.
+Unreferenced leftovers remain eligible for removal.
+
+After byte verification, installed-skill resync (decision 97; below) and GC
+still run best-effort. Before #491, optional GC ran unless `--no-gc` was
+set, with no check on executable location or identity. Its temp sweep
+repeated the Windows preflight sweep. Now optional GC handles build
+artifacts and backup retention, not temp shims, in both the real run and
+the human dry-run report. An earlier guard compared only the named and
+final resolved executable paths (and could skip GC based solely on a
+`memhub-upgrade-` filename). An intermediate link could still be removed
+from a cleanup directory. Now both runs skip optional GC with `--no-gc`,
+if the PATH or Cargo executable traverses a cleanup location, including via
+intermediate file or directory links, or if the paths cannot be verified
+as separate. An executable's filename alone does not block optional GC.
+When optional GC runs, its build-artifact and backup-retention rules are
+unchanged. This guard does not lock out concurrent filesystem changes.
+On Windows, upgrade retains its own guarded temp sweep even with `--no-gc`.
+On Unix, the temp sweep runs only when optional GC runs, now with the
+same identity protection. Standalone GC still sweeps old temp shims
+without the upgrade-specific guard.
+
+Upgrade launches the private Cargo artifact, not the installed name, and
+sends the checked PATH selection and build digest through a private pipe. Every
+`--finish` pass verifies the build and the installed bytes, then rechecks
+the PATH selection and the identity of the file it read immediately before
+database work. This is not an atomic check across shells or processes.
+Direct or legacy invocations without the handoff are refused;
+an environment variable naming another file
+is not a handoff. This applies to the upgrade finish entry point only,
+not ordinary DB opens or other commands.
+
+From an older installation (or if unsure), build in the current source
+checkout and invoke the resulting binary directly. The normal
+`cargo build --release --locked` is safe for bootstrap only when you know
+its output cannot overwrite the PATH executable or Cargo destination,
+including through a link. Otherwise, set `bootstrap` to the absolute path
+of a fresh empty scratch directory and isolate both Cargo output directories:
+
+```sh
+CARGO_BUILD_BUILD_DIR="$bootstrap" cargo build --release --locked --target-dir "$bootstrap"
+"$bootstrap/release/memhub" upgrade --dry-run
+"$bootstrap/release/memhub" upgrade
+```
+
+In PowerShell:
+
+```powershell
+$previousBuildDir = $env:CARGO_BUILD_BUILD_DIR
+try {
+    $env:CARGO_BUILD_BUILD_DIR = $bootstrap
+    cargo build --release --locked --target-dir "$bootstrap"
+    if ($LASTEXITCODE -ne 0) { throw "Bootstrap build failed" }
+} finally {
+    $env:CARGO_BUILD_BUILD_DIR = $previousBuildDir
+}
+& "$bootstrap/release/memhub.exe" upgrade --dry-run
+& "$bootstrap/release/memhub.exe" upgrade
+```
+
+If Cargo is configured with a target triple, use the actual path under
+`$bootstrap/<triple>/release/`. This separate build can need a cold asset
+download. It does not override the cache used by the subsequent upgrade.
+Previous bootstrap guidance used `cargo run --release -- upgrade`. On Windows
+`cargo run` adds its build output to PATH and can select the source build
+instead of the user's installed executable; upgrade refuses that detected
+case. The separate Cargo build can populate the cache even when you only
+preview; the preview itself does not replace executables,
+change installed configuration, or migrate databases. Keep mismatch
+confirmation and Windows self-stage permission separate. The
+migrate+verify pass installs the session-start hook (below)
+and prints a per-instance
 `ready/migrated/skipped/ERROR` table plus a per-agent skills line and a
 per-file hooks line (`--json` carries `skills` and `hooks` arrays).
-`--dry-run` reports the plan (including would-sync skill counts and
-would-add hook entries) and changes nothing. Before issue #286 the flow
+Restart running hosts and memhub servers after a successful upgrade.
+The preview still includes would-sync skill counts and would-add hook entries.
+Preview does not invoke Cargo to check its layout. If PATH selection permits
+an upgrade, text and JSON report that the build layout check is pending:
+a real run still checks for output overlap and can refuse before building.
+In dry-run JSON, `would_run` used to be a fixed Cargo install command
+string; it is now `null`. `build_preflight` reports the pending check and
+`build_if_preflight_passes` gives the conditional scratch install command.
+Both are `null` when the PATH comparison already blocks the upgrade.
+The existing `path_shadow` string now describes the general PATH/Cargo
+comparison, not the special `~/.local/bin` symlink. Consumers should not
+match the old strings or assume `would_run` is non-null. New keys are
+`cargo_destination`, `path_executable`, `resolved_path_executable`
+(the latter two are null without an agreed selection),
+`needs_path_approval`, and `conflicting_windows_paths` (null or an
+array in cmd, PowerShell, Git Bash order, with null for not found).
+The other dry-run fields retain their shapes.
+Before issue #286 the flow
 wrote no agent-CLI config file at all; it now merges one hook entry into
 `~/.claude/settings.json` and `~/.codex/hooks.json` (MCP registration is
 still manual). `memhub doctor` reads agent-CLI config and reports whether
@@ -1952,9 +2120,8 @@ host marker permits creating the shared skill directory; `~/.gemini`
 alone is insufficient. The same ownership, dry-run, additive-copy and
 orphan-reporting rules apply. A malformed or inaccessible setup/install
 path is reported without clobbering it. Default builds skip metrics.
-For the first upgrade adding this target, run the current source via
-`cargo run --release -- upgrade` (preview with `--dry-run --no-gc`), or
-install the new binary first: the invoking binary performs skill resync,
+For the first upgrade adding this target, use the source bootstrap above
+(preview with `--dry-run --no-gc`). The invoking binary performs skill resync,
 so an older installed binary cannot enumerate the new target yet.
 
 Instances are enumerated from a **self-maintaining registry**, never a
@@ -1979,8 +2146,8 @@ machine-local and **not** exported by `memhub export`. Skill resync
 likewise preserves the existing legacy-host rule: it
 never creates `~/.claude/commands`, `~/.codex/skills`,
 `~/.config/opencode/skills`, or `~/.config/opencode/commands`, and a
-non-directory at that path is a clean skip, not a clobber (mirrors the
-PATH-shadow and global-store "only act on what exists" rule). The
+non-directory at that path is a clean skip, not a clobber (as before,
+only existing global-store targets are acted on). The
 Antigravity setup-marker exception above permits its missing shared skill
 directory to be created, but never creates the CLI setup directory. The
 session-start hook install follows the same rule at the directory level:
@@ -2017,9 +2184,10 @@ PROJECT.md is capped at 8,000 bytes, which sits near that limit. (Before
 #300 both agents got the same handler, without the field.) The Claude
 Code handler does not carry it.
 
-The install runs in the `--finish` pass (the freshly installed binary),
-so the first upgrade from a binary that predates it still installs the
-hook. It acts only on an agent whose directory exists: if `~/.claude` or
+Before #491, the hook install ran in `--finish` from the freshly installed
+binary. It still runs in `--finish`, now from the verified private build,
+so the first upgrade from a binary that predates the hook still installs it.
+It acts only on an agent whose directory exists: if `~/.claude` or
 `~/.codex` does not exist, that row reads `skipped (no ~/.codex)` (or
 `~/.claude`) and nothing is created for it; if the path exists but is
 not a directory, the row reads `skipped (~/.codex is not a directory)`
@@ -2077,10 +2245,11 @@ has since been removed; not put back") and does not add it back (delete
 that record to opt back in). `--no-hooks` skips the step (both rows read
 `skipped`); `--dry-run` reports `would add` / `would update` without
 writing either file or the record. The first upgrade from a binary older
-than this change cannot take `--no-hooks`: that run is orchestrated by
-the old binary, whose argument parser rejects the flag. To skip the hook
-on that first upgrade, run `cargo install --path .` in the source repo
-first, then `memhub upgrade --no-hooks`. Codex runs a new or changed
+than the hook addition could not take `--no-hooks` if started with the
+old binary. The old workaround was `cargo install --path .` first, then
+`memhub upgrade --no-hooks`. Build current source as above and pass
+`upgrade --no-hooks` to the resulting binary instead, so replacement still
+goes through the PATH preview. Codex runs a new or changed
 hook only after the user approves it once in its `/hooks` screen, so
 whenever upgrade adds the Codex entry its report row says to do that.
 OpenCode is not supported: it has no config-only session-start hook (it
@@ -2111,10 +2280,13 @@ Third-party dependency rlibs carry one hash, never balloon, and are
 structurally never considered; `incremental/` is left alone (deleting
 it only slows the next build). Worst case of pruning a superseded hash
 is one rebuilt test binary — Cargo recovers, the current set is never
-touched, so it cannot corrupt a tree. Runs **automatically inside
-`memhub upgrade`** (best-effort, never fatal — same posture as the
-skill/registry writes; `--no-gc` skips it, `--dry-run` reports it) and
-standalone as `memhub gc [--dry-run] [--json]`. Pure `std::fs`,
+touched, so it cannot corrupt a tree. Before #491, automatic GC inside
+`memhub upgrade` ran unless `--no-gc` was set and also swept temp shims.
+Upgrade still runs optional build-artifact and backup GC best-effort
+(never fatal, like skill and registry writes), subject to the
+[cleanup check above](#machine-wide-upgrade); human `--dry-run` reports that
+same scope without deletion. Standalone `memhub gc [--dry-run] [--json]`
+still includes its own temp sweep. Pure `std::fs`,
 OS-agnostic (macOS + Windows). Intentionally not a skill — ops
 housekeeping like `upgrade` itself, surfaced via the CLI and the
 upgrade flow.

@@ -1,18 +1,14 @@
 ---
 name: upgrade
-description: Rebuild + install memhub and bring every memhub instance on this machine (each known repo DB + the machine-global store) to head schema, resync installed agent skill wrappers, with a one-time fix for the ~/.local/bin PATH shadow. Run from the memhub source repo.
+description: Replace the memhub executable on PATH, refresh agent wrappers, and migrate known databases from the memhub source checkout.
 framework: memhub
 framework_version: 1.0.0
 last_updated: 2026-05-18
 ---
 
-`memhub upgrade` is the one dependable command to make **every** memhub
-install on this machine coherent after a code change — not just
-whichever repo you happened to rebuild from. It rebuilds + installs the
-binary, fixes the stale-`~/.local/bin` PATH shadow once and for all,
-resyncs the installed slash-command skill wrappers, then migrates and
-smoke-tests every known repo DB plus the machine-global store, printing
-a per-instance ready table.
+`memhub upgrade` rebuilds and replaces the memhub executable selected by
+PATH, refreshes installed agent wrappers, and migrates and smoke-tests
+known repo DBs and the machine-global store.
 
 It exists because the old hand-run recipe (`cargo install --path .
 --force` + manual `cp`) silently left a stale binary on PATH across
@@ -23,15 +19,14 @@ global store, each possibly on an old schema).
 
 After pulling memhub changes that bump the schema or change behavior,
 and you want **all** repos + the global store ready, not just one.
-This is a machine-state-changing maintenance action (it reinstalls the
-binary and may rewrite a symlink) — **suggest it and let the user run
-it**; do not run it autonomously.
+This replaces a machine executable and can migrate databases. **Suggest
+it and let the user run it**; do not run it autonomously.
 
 ## Preconditions
 
 - Run from the **memhub source repo** (it rebuilds from source; it
   checks `Cargo.toml` is the `memhub` package and errors otherwise).
-- `cargo` on PATH.
+- `cargo` and a native `memhub` executable on PATH (not a launcher).
 
 ## Enumeration is a registry, not a scan
 
@@ -47,35 +42,62 @@ its next `open_project` anyway, so only a report row is lost, not
 correctness. Seed it explicitly with `--also`:
 
 ```bash
-memhub upgrade --also /path/to/untouched/repo   # repeatable; also persists it
+./target/release/memhub upgrade --also /path/to/untouched/repo
 ```
+
+Repeat `--also` as needed; upgrade remembers each root.
 
 ## Usage
 
+From the current source checkout, build first and invoke the result
+directly. An older installed `memhub upgrade` runs the old workflow;
+`cargo run` can put its own output on Windows PATH. The build can warm
+the source cache; the preview does not replace binaries or migrate databases.
+Use the normal build below only if its output cannot overwrite the PATH
+executable or Cargo destination, including through a link. Otherwise use
+the separate scratch target in `docs/reference/operations.md` (Machine-wide upgrade).
+
 ```bash
-memhub upgrade            # rebuild+install, fix PATH shadow, resync skills, migrate+verify all
-memhub upgrade --dry-run  # show what would happen; NO install/symlink/migration/skill copy
-memhub upgrade --json     # machine-readable instance table + skills array
-memhub upgrade --yes      # don't prompt before replacing a non-symlink shadow
-memhub upgrade --no-skills # skip the skill-wrapper resync; binary + DB migrate still run
-memhub upgrade --no-hooks  # skip the session-start hook install (Claude Code, Codex)
-memhub upgrade --allow-self-stage # Windows + no TTY (CI/agent): permit the staged relaunch
+cargo build --release --locked
+./target/release/memhub upgrade --dry-run
+./target/release/memhub upgrade
 ```
+
+Use `./target/release/memhub.exe` on Windows, or the actual output path
+if Cargo's target directory or target triple is configured differently.
+Review the preview before running the real upgrade.
+
+Add `--json` for the machine-readable instance table and skills array,
+`--no-skills` to skip wrapper resync, or `--no-hooks` to skip the
+Claude Code and Codex hook install. Only add `--yes` with explicit
+approval to replace a differing PATH executable.
 
 Always show the user `--dry-run` output first if there is any doubt
 about what will change.
 
 ## What it does, in order
 
-1. `cargo install --path . --force --locked` (aborts the whole run on
-   build failure — no half-upgrade).
-2. **PATH-shadow fix (closes the recurring stale-binary bug):** if
-   `~/.local/bin/memhub` is a *regular file* shadowing
-   `~/.cargo/bin/memhub`, it is replaced **once** with a symlink so
-   every future install just works. Already-a-symlink → idempotent
-   no-op. A non-symlink shadow is replaced only after a y/N
-   confirmation (or `--yes`); declined → the exact manual `ln -sf`
-   command is printed.
+Before #491, `cargo install --path . --force --locked` wrote to Cargo's
+real bin, then upgrade offered to symlink a `~/.local/bin/memhub` shadow
+there (a Windows copy if symlinking failed).
+It left a symlink to Cargo alone but offered to repoint one from another
+copy to Cargo. Now it keeps that link and, with approval, updates only
+the executable it points to. Declining the old fix printed `ln -sf`
+guidance but did not stop migration. Hooks ran from the installed binary.
+Now the preview gates replacement and migration, and hooks run from
+the private build.
+
+1. **Preview:** compare the PATH entry and Cargo destination by file
+   identity. A different or missing Cargo copy requires confirmation
+   (`--yes` unattended); refusal changes neither executable nor databases.
+   A script or an ambiguous Windows command selection blocks upgrade,
+   even with `--yes`. Check that your shell runs the selected Memhub;
+   this check cannot certify that a compiled executable is not a shim.
+2. **Build and replace:** use Cargo's normal build cache and a disposable
+   install root. Run the private build with `--version` before staging it
+   beside the resolved PATH target. If it cannot launch or replacement
+   fails, the old binary stays in place. No distinct Cargo copy or symlink
+   is rewritten.
 3. **Skill-wrapper resync (decision 97):** for each agent dir that
    *already exists* — `~/.claude/commands/` (flat `*.md`),
    `~/.codex/skills/` (dir-per-skill) — copies the source repo's
@@ -87,13 +109,13 @@ about what will change.
    that does not exist is skipped, never created. `--no-skills` skips
    this step. Internalizes the old manual `cp` recipe, which becomes a
    fallback only.
-4. Re-execs the **freshly installed** binary for the migrate+verify
-   pass, so migrations run under new code (old code only knows old
-   migrations).
+4. Runs migrations from the private fresh build after verifying the PATH
+   executable. The child checks the PATH selection and bytes again
+   before opening any DB.
 5. For each instance: open (auto-applies migrations) → compare schema
    → tiny FTS recall smoke → row in the table.
 6. **Session-start hook:** `memhub upgrade` installs the session-start
-   hook for Claude Code and Codex (in that same freshly installed pass):
+   hook for Claude Code and Codex (in that same private-build pass):
    a user-scope SessionStart entry running `memhub hook session-start`,
    into `~/.claude/settings.json` and `~/.codex/hooks.json` (only for an
    agent whose dir exists; never duplicated; a deleted entry stays out).
@@ -136,35 +158,23 @@ about what will change.
 - Registry membership is **not** M9 opt-in — recall never reads it and
   stays gated on each repo's own `[global] enabled`.
 - Skill resync only writes into an agent dir that **already exists** —
-  same conservative rule as the PATH-shadow and global-store steps. It
-  never creates `~/.claude/commands` or `~/.codex/skills`.
-- On Windows, symlink creation may need privilege; the shadow fix
-  falls back to a copy (re-run `memhub upgrade` after each install).
+  it never creates `~/.claude/commands` or `~/.codex/skills`.
+- Restart running hosts and memhub servers after success.
 
 ## Windows: the staged relaunch (and what agents must do)
 
-Windows locks a running `.exe`, so the process that invokes `memhub
-upgrade` cannot have its own binary replaced by `cargo install`. The
-command handles this automatically: it copies itself to a `%TEMP%`
-shim, relaunches that with `--staged`, and the original exits so its
-lock releases. **Consequence: the invoking shell receives exit code 0
-before the upgrade has actually finished or failed.**
+Windows locks a running `.exe`. When upgrading its own image, memhub
+relaunches from a temporary copy and the original exits to release the
+lock. Before #491, `--staged` did not require a parent preview; it now
+requires and rechecks the parent's approved preview. The relaunch is
+automatic with a terminal, or requires `--allow-self-stage`
+unattended (separate from `--yes`). Older instructions described an exit 0
+handoff; the invoking shell now receives exit 3, not a completion result.
 
-- **Interactive (a TTY is attached):** staging happens automatically.
-  Watch the staged run's streamed output and its final
-  `memhub upgrade: SUCCESS|FAILED` line.
-- **Non-interactive (CI, or an agent invoking it — no TTY):** the
-  command **refuses by default** with an explanatory error rather than
-  losing the exit code silently. Re-run with `--allow-self-stage` to
-  permit it.
+After exit 3, run the built executable with `upgrade --verify-last`: exit 0 means success,
+1 means failure or no record, and 3 means pending. Check the final
+`memhub upgrade:` line or the timestamp in `~/.memhub/last_upgrade.json`
+to confirm the result belongs to this invocation. If another process
+locks the destination, close it and retry; no migration ran.
 
-Because exit code 0 is not a success signal on a staged run, **do not
-report success from the exit code**. The real outcome is durably
-recorded at `~/.memhub/last_upgrade.json`
-(`{"ok":bool,"summary":"...","unix_ms":...}`): a fresh `ok:true` is
-success; `ok:false` with "completion not yet recorded" means it is
-still running or was killed mid-run; any other `ok:false` is a real
-failure. Poll that file (and check `unix_ms` is newer than when you
-launched) to determine the result.
-
-Non-Windows platforms never stage — this whole section is inert there.
+Non-Windows platforms never stage.

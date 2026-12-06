@@ -405,8 +405,10 @@ fn write_golden(f: &Fixture) -> String {
 /// migrate-and-verify phase alone: nothing is built or installed.
 fn finish_global_row(f: &Fixture) -> Value {
     let work = tempdir().expect("work dir");
-    let out = Command::new(env!("CARGO_BIN_EXE_memhub"))
-        .args(["upgrade", "--finish", "--json", "--no-gc", "--no-hooks"])
+    let args = ["upgrade", "--finish", "--json", "--no-gc", "--no-hooks"];
+    let (mut child, _active) = crate::support::upgrade_test_command(&args);
+    let out = child
+        .args(args)
         .current_dir(work.path())
         .env("HOME", f.home.path())
         .env("USERPROFILE", f.home.path())
@@ -435,7 +437,7 @@ fn finish_global_row(f: &Fixture) -> Value {
 /// `upgrade --dry-run --json`'s `global_store` preview (the source repo is
 /// the cwd, as upgrade requires).
 fn dry_run_global_preview(f: &Fixture) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_memhub"))
+    let out = crate::support::upgrade_child()
         .args(["upgrade", "--dry-run", "--json", "--no-gc", "--no-hooks"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("HOME", f.home.path())
