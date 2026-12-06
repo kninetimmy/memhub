@@ -26,11 +26,15 @@ pub(in crate::commands) const LEGACY_MOVE_HINT: &str =
 /// the checkout. The old source must be missing, not every parent directory.
 fn old_suffixes<'a>(root: &Path, old: &'a Path) -> impl Iterator<Item = (&'a Path, String)> {
     old.ancestors().skip(1).filter_map(move |ancestor| {
-        if !ancestor.is_absolute() || native_suffix(root, ancestor).is_some() {
+        if !ancestor.is_absolute() || same_root(root, ancestor) {
             return None;
         }
         Some((ancestor, relative_key(old.strip_prefix(ancestor).ok()?)?))
     })
+}
+
+fn same_root(a: &Path, b: &Path) -> bool {
+    native_suffix(a, b).is_some_and(|suffix| suffix.as_os_str().is_empty())
 }
 
 #[derive(Default)]
@@ -56,7 +60,7 @@ impl MoveEvidence {
         while let Some(row) = rows.next()? {
             let path: String = row.get(1)?;
             let path = Path::new(&path);
-            if native_suffix(path, &root).is_some() || !missing_source(path) {
+            if !missing_source(path) {
                 continue;
             }
             let stored_hash: String = row.get(2)?;
@@ -88,10 +92,9 @@ impl MoveEvidence {
             }
         }
         for (id, old_root, key) in candidates {
-            // A basename alone says nothing about checkout ownership. A
-            // matching directory suffix or a hash-backed root is credible
-            // enough to pause, not enough to relink without confirmation.
-            if key.contains('/') || evidence.inferred_roots.contains(&old_root) {
+            // A suffix of any depth is just a mapping. Only a snapshot
+            // match corroborates the former root for other, edited rows.
+            if evidence.inferred_roots.contains(&old_root) {
                 evidence.claims.entry(key).or_default().insert(id);
             }
         }
@@ -252,9 +255,9 @@ fn plan(
                 Err(err) if err.kind() == ErrorKind::NotFound => root.to_owned(),
                 Err(err) => return Err(err.into()),
             };
-            if native_suffix(&checkout, &root).is_some() {
+            if same_root(&checkout, &root) {
                 return Err(invalid(
-                    "--previous-root must not contain the current checkout",
+                    "--previous-root must differ from the current checkout",
                 ));
             }
             Ok(root)
@@ -302,7 +305,7 @@ fn plan(
                     reason,
                 })
             };
-            if native_suffix(path, &checkout).is_some() || !missing_source(path) {
+            if !missing_source(path) {
                 skip("old path still exists or could not be verified missing");
                 continue;
             }

@@ -78,6 +78,80 @@ pub(super) fn native_suffix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path>
     path.strip_prefix(root).ok()
 }
 
+/// Resolve a lookup's location, not the current target of a link at that
+/// location. Only the trusted caller directory and project root are anchors.
+pub(super) fn lookup_location(
+    start: &Path,
+    root: Option<(&Path, &Path)>,
+    argument: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let (mut location, tail) = if argument.is_absolute() {
+        root.and_then(|(supplied, canonical)| {
+            let tail =
+                native_suffix(argument, canonical).or_else(|| native_suffix(argument, supplied))?;
+            Some((canonical.to_owned(), tail))
+        })
+        .unwrap_or_else(|| (PathBuf::new(), argument))
+    } else {
+        // Drive-relative and drive-less rooted arguments do not name an
+        // unambiguous location relative to the caller.
+        if argument.has_root() || matches!(argument.components().next(), Some(Component::Prefix(_)))
+        {
+            return Ok(None);
+        }
+        (start.canonicalize()?, argument)
+    };
+    for part in tail.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Do not collapse "redirect/.." to a different location.
+                if !direct_path(&location)
+                    || !fs::symlink_metadata(&location).is_ok_and(|meta| meta.is_dir())
+                {
+                    return Ok(None);
+                }
+                location.pop();
+            }
+            // Reparsing a Windows component must not turn it into a drive
+            // prefix or split a slash preserved by a verbatim input.
+            #[cfg(windows)]
+            Component::Normal(name) if Path::new(name).components().next() != Some(part) => {
+                return Ok(None);
+            }
+            _ => location.push(part.as_os_str()),
+        }
+    }
+    Ok(Some(location))
+}
+
+pub(super) fn direct_path(path: &Path) -> bool {
+    let ancestors: Vec<_> = path.ancestors().filter(|p| p.is_absolute()).collect();
+    ancestors
+        .into_iter()
+        .rev()
+        .all(|part| fs::symlink_metadata(part).is_ok_and(|meta| !is_link_or_reparse_point(&meta)))
+}
+
+/// Canonical Windows keys are usually verbatim DOS or UNC paths. Lookup
+/// must recognize either spelling even when the recorded file is gone.
+#[cfg(windows)]
+pub(super) fn alternate_windows_spelling(path: &Path) -> Option<String> {
+    use std::path::Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
+
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    let text = path.to_str()?;
+    match prefix.kind() {
+        Disk(_) => Some(format!(r"\\?\{text}")),
+        UNC(..) => Some(format!(r"\\?\UNC\{}", text.strip_prefix(r"\\")?)),
+        VerbatimDisk(_) => Some(text.strip_prefix(r"\\?\")?.to_owned()),
+        VerbatimUNC(..) => Some(format!(r"\\{}", text.strip_prefix(r"\\?\UNC\")?)),
+        _ => None,
+    }
+}
+
 /// A missing direct source is evidence; a redirect or access error is not.
 /// Do not open an old absolute source just to decide if it is a legacy row.
 pub(super) fn missing_source(path: &Path) -> bool {

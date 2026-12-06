@@ -4,6 +4,16 @@ fn add(f: &Fixture, path: &str) -> Value {
     f.json(&["doc", "add", "--json", "--", path])
 }
 
+fn listed(f: &Fixture, id: i64) -> Value {
+    f.json(&["doc", "ls", "--json"])["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+        .clone()
+}
+
 fn old_key(f: &Fixture, file: &str, id: i64) -> PathBuf {
     let path = fs::canonicalize(f.repo.join(file)).unwrap();
     f.db()
@@ -63,7 +73,7 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
     )
     .unwrap();
     fs::write(f.repo.join("edited.md"), "# Original\n\nvelvetplatypus").unwrap();
-    let external = f.temp.path().join("outside.md");
+    let external = f.temp.path().canonicalize().unwrap().join("outside.md");
     fs::write(&external, "# External\n\nouter evidence").unwrap();
     let steady = add(&f, "guides/steady.md");
     let edited = add(&f, "edited.md");
@@ -201,6 +211,89 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
             .contains("copperotter")
     );
     assert!(items(&f.scan()).is_empty());
+}
+
+#[test]
+fn doc_relocation_between_parent_and_child_allows_inferred_and_explicit_roots() {
+    for into_child in [true, false] {
+        let mut f = Fixture::new();
+        if !into_child {
+            let parent = f.temp.path().join("parent");
+            fs::create_dir(&parent).unwrap();
+            let child = parent.join("child");
+            fs::rename(&f.repo, &child).unwrap();
+            f.repo = child;
+        }
+        let file = "docs/guide.md";
+        fs::create_dir(f.repo.join("docs")).unwrap();
+        fs::write(f.repo.join(file), "# Same snapshot").unwrap();
+        let id = add(&f, file)["id"].as_i64().unwrap();
+        let old_root = f.repo.canonicalize().unwrap();
+        let old_file = old_key(&f, file, id);
+        let new = if into_child {
+            f.repo.join("child")
+        } else {
+            f.repo.parent().unwrap().to_owned()
+        };
+        move_checkout(&mut f, "staging");
+        if into_child {
+            fs::create_dir(new.parent().unwrap()).unwrap();
+        } else {
+            fs::remove_dir(&new).unwrap();
+        }
+        fs::rename(&f.repo, &new).unwrap();
+        f.repo = new;
+        assert!(!old_file.exists());
+
+        let args = ["doc", "repair-paths", "--json"];
+        let inferred = f.json(&args);
+        assert_eq!(inferred["previous_root"], old_root.to_str().unwrap());
+        assert_eq!(inferred["changes"][0]["to"], file);
+        let old = ["--previous-root", old_root.to_str().unwrap()];
+        let args = [args.as_slice(), &old].concat();
+        let explicit = f.json(&args);
+        assert_eq!(explicit["changes"], inferred["changes"]);
+        let checkout = f.repo.canonicalize().unwrap();
+        let same = f.run(&[
+            "doc",
+            "repair-paths",
+            "--previous-root",
+            checkout.to_str().unwrap(),
+        ]);
+        assert!(!same.status.success());
+        assert!(String::from_utf8_lossy(&same.stderr).contains("must differ"));
+        let scan = f.scan();
+        let item = row_item(&scan, "out_of_date_document", id);
+        assert_eq!(item["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(item["actions"][0]["action"], "keep");
+        let duplicate = f.run(&["doc", "add", file]);
+        assert!(!duplicate.status.success());
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("repair-paths"));
+
+        // The maintained add above updates projects.root_path. Restore its
+        // stale value to check the repair entry point's narrower binding.
+        f.db()
+            .execute("UPDATE projects SET root_path = ?1", [old_root.to_str()])
+            .unwrap();
+        let before = snapshot(&f);
+        let result = f
+            .command(env!("CARGO_BIN_EXE_memhub"))
+            .current_dir(f.repo.join("docs"))
+            .args(args)
+            .args(["--confirm", explicit["confirmation"].as_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result["applied"], true);
+        assert_eq!(result["changes"], explicit["changes"]);
+        assert_eq!(snapshot(&f), before);
+        let registered_root: String = f
+            .db()
+            .query_row("SELECT root_path FROM projects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(Some(registered_root.as_str()), old_root.to_str());
+    }
 }
 
 #[test]
@@ -356,35 +449,141 @@ fn doc_relocation_relative_lookup_uses_the_callers_directory() {
     assert!(shown.status.success(), "{shown:?}");
     let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(shown, f.json(&["doc", "show", "guide.md", "--json"]));
+    let from_parent = run(&["doc", "show", "../guide.md", "--json"]);
+    assert!(from_parent.status.success(), "{from_parent:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&from_parent.stdout).unwrap(),
+        shown
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn doc_relocation_lookup_never_substitutes_a_redirected_target() {
+    let f = Fixture::new();
+    let caller = f.repo.join("nested");
+    let a = caller.join("a");
+    let b = caller.join("b");
+    for (dir, text) in [(&a, "# Snapshot A"), (&b, "# Snapshot B")] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("guide.md"), text).unwrap();
+    }
+    let id_a = add(&f, "nested/a/guide.md")["id"].as_i64().unwrap();
+    let id_b = add(&f, "nested/b/guide.md")["id"].as_i64().unwrap();
+    let shown_b = f.json(&["doc", "show", &id_b.to_string(), "--json"]);
+    let listed_b = listed(&f, id_b);
+    fs::write(f.repo.join("extra.md"), "# A competing stored snapshot").unwrap();
+    let extra_id = add(&f, "extra.md")["id"].as_i64().unwrap();
+    let original_a = a.join("guide.md").canonicalize().unwrap();
+    f.db()
+        .execute(
+            "UPDATE documents SET path = ?1 WHERE id = ?2",
+            params![original_a.to_str(), extra_id],
+        )
+        .unwrap();
+    fs::remove_file(a.join("guide.md")).unwrap();
+    fs::remove_dir(&a).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    #[cfg(windows)]
+    assert!(
+        f.command("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&a)
+            .arg(&b)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run = |args: &[&str]| {
+        f.command(env!("CARGO_BIN_EXE_memhub"))
+            .current_dir(&caller)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let source = "a/guide.md";
+    let archive = ["doc", "archive", source, "--reason", "retired"];
+    let unarchive = ["doc", "unarchive", source];
+    let remove = ["doc", "rm", source, "--json"];
+    let show = ["doc", "show", source, "--json"];
+    let before = snapshot(&f);
+    for args in [&archive[..], &unarchive, &remove, &show] {
+        let result = run(args);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("multiple documents"));
+    }
+    assert_eq!(snapshot(&f), before);
+    f.ok(&["doc", "rm", &extra_id.to_string()]);
+    let shown = run(&show);
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&shown.stdout).unwrap()["id"],
+        id_a
+    );
+    assert!(run(&archive).status.success());
+    assert!(listed(&f, id_a)["archived_at"].is_string());
+    assert!(run(&unarchive).status.success());
+    assert!(listed(&f, id_a)["archived_at"].is_null());
+    // The legacy absolute spelling remains usable even at a redirected
+    // location, but the redirect alone cannot name B after A is removed.
+    f.db()
+        .execute(
+            "UPDATE documents SET path = ?1 WHERE id = ?2",
+            params![original_a.to_str(), id_a],
+        )
+        .unwrap();
+    let absolute_a = if cfg!(windows) {
+        a.join("guide.md")
+    } else {
+        original_a
+    };
+    let shown = run(&["doc", "show", absolute_a.to_str().unwrap(), "--json"]);
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&shown.stdout).unwrap()["id"],
+        id_a
+    );
+    assert!(run(&remove).status.success());
+    assert_eq!(run(&show).status.code(), Some(1));
+    assert_eq!(
+        f.json(&["doc", "show", &id_b.to_string(), "--json"]),
+        shown_b
+    );
+    assert_eq!(listed(&f, id_b), listed_b);
 }
 
 #[test]
-fn doc_relocation_does_not_claim_an_unrelated_external_basename() {
-    let f = Fixture::new();
-    let vendor = f.temp.path().join("vendor");
-    fs::create_dir(&vendor).unwrap();
-    let external = vendor.join("README.md");
-    fs::write(&external, "# Vendor snapshot").unwrap();
-    let metadata = add(&f, external.to_str().unwrap());
-    let id = metadata["id"].as_i64().unwrap();
-    fs::remove_dir_all(vendor).unwrap();
-    fs::write(f.repo.join("README.md"), "# Different project snapshot").unwrap();
-    let scan = f.scan();
-    let item = row_item(&scan, "out_of_date_document", id);
-    f.ok(&action(item, "archive"));
-    let new = add(&f, "README.md");
-    assert_eq!(new["status"], "created");
-    assert_ne!(new["id"], id);
-    assert_eq!(new["path"], "README.md");
-    let docs = f.json(&["doc", "ls", "--json"]);
-    let external = docs["docs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|doc| doc["id"] == id)
-        .unwrap();
-    assert_eq!(external["path"], metadata["path"]);
-    assert!(external["archived_at"].is_string());
+fn doc_relocation_does_not_claim_an_unrelated_external_suffix() {
+    for file in ["README.md", "docs/guide.md"] {
+        let f = Fixture::new();
+        let vendor = f.temp.path().join("vendor");
+        let external = vendor.join(file);
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external, "# Vendor snapshot").unwrap();
+        let metadata = add(&f, external.to_str().unwrap());
+        let id = metadata["id"].as_i64().unwrap();
+        fs::remove_dir_all(vendor).unwrap();
+        let local = f.repo.join(file);
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        fs::write(local, "# Different project snapshot").unwrap();
+        let plan = f.json(&["doc", "repair-paths", "--json"]);
+        assert!(plan["confirmation"].is_null());
+        let new = add(&f, file);
+        assert_eq!(new["status"], "created");
+        assert_ne!(new["id"], id);
+        assert_eq!(new["path"], file);
+        let shown = f.json(&["doc", "show", &id.to_string(), "--json"]);
+        assert_eq!(shown["path"], metadata["path"]);
+        assert_eq!(shown["chunks"][0]["body"], "# Vendor snapshot");
+        assert!(listed(&f, id)["archived_at"].is_null());
+        let scan = f.scan();
+        f.ok(&action(
+            row_item(&scan, "out_of_date_document", id),
+            "archive",
+        ));
+        assert!(listed(&f, id)["archived_at"].is_string());
+    }
 }
 
 #[test]

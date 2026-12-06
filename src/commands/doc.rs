@@ -257,38 +257,69 @@ pub fn add(start: &Path, file: &Path, title: Option<&str>, actor: &str) -> Resul
     let content = fs::read_to_string(&canonical).map_err(|e| {
         crate::MemhubError::InvalidInput(format!("cannot read {}: {e}", file.display()))
     })?;
+    ingest_repo(
+        db::open_project(start)?,
+        &canonical,
+        content,
+        title,
+        actor,
+        true,
+    )
+}
 
-    let mut ctx = db::open_project(start)?;
+/// MCP's path policy authorized this source, not other paths in the document
+/// registry. Keep relocation probing out of this ingestion path.
+pub(crate) fn add_confined(
+    ctx: db::ProjectContext,
+    canonical: &Path,
+    title: Option<&str>,
+    actor: &str,
+) -> Result<DocAddOutcome> {
+    let content = fs::read_to_string(canonical).map_err(|e| {
+        crate::MemhubError::InvalidInput(format!("cannot read {}: {e}", canonical.display()))
+    })?;
+    ingest_repo(ctx, canonical, content, title, actor, false)
+}
+
+fn ingest_repo(
+    mut ctx: db::ProjectContext,
+    canonical: &Path,
+    content: String,
+    title: Option<&str>,
+    actor: &str,
+    inspect_moves: bool,
+) -> Result<DocAddOutcome> {
     let root = ctx.paths.repo_root.canonicalize()?;
     let absolute = canonical
         .to_str()
         .ok_or_else(|| crate::MemhubError::InvalidInput("document path is not UTF-8".into()))?;
-    let portable = path::repo_key(&root, &canonical);
+    let portable = path::repo_key(&root, canonical);
     let mode = ctx.config.retrieval.mode;
     let tx = ctx.conn.transaction()?;
-    let (selected, stored_key) =
-        match find_doc_path(&tx, [portable.as_deref(), Some(absolute), None])? {
-            // An existing absolute key still identifies the same row. A normal
-            // refresh does not change it, even if the file is inside the repo.
-            Some((id, path)) => (Some(id), path),
-            None => {
-                let key = if canonical.starts_with(&root) {
-                    let key = portable.ok_or_else(|| {
-                        crate::MemhubError::InvalidInput("document path is not portable".into())
-                    })?;
-                    if let Some(id) = MoveEvidence::inspect(&tx, &root, &[])?.blocked_add(&key) {
-                        return Err(crate::MemhubError::InvalidInput(format!(
-                            "document #{id}: {LEGACY_MOVE_HINT}"
-                        )));
-                    }
-                    key
-                } else {
-                    absolute.to_owned()
-                };
-                (None, key)
-            }
-        };
-    let doc = prepare_snapshot(content, &canonical, stored_key, title);
+    let (selected, stored_key) = match find_doc_path(&tx, [portable.as_deref(), Some(absolute)])? {
+        // An existing absolute key still identifies the same row. A normal
+        // refresh does not change it, even if the file is inside the repo.
+        Some((id, path)) => (Some(id), path),
+        None => {
+            let key = if canonical.starts_with(&root) {
+                let key = portable.ok_or_else(|| {
+                    crate::MemhubError::InvalidInput("document path is not portable".into())
+                })?;
+                if inspect_moves
+                    && let Some(id) = MoveEvidence::inspect(&tx, &root, &[])?.blocked_add(&key)
+                {
+                    return Err(crate::MemhubError::InvalidInput(format!(
+                        "document #{id}: {LEGACY_MOVE_HINT}"
+                    )));
+                }
+                key
+            } else {
+                absolute.to_owned()
+            };
+            (None, key)
+        }
+    };
+    let doc = prepare_snapshot(content, canonical, stored_key, title);
     let r = ingest_in_tx(&tx, &doc, actor, mode, selected)?;
     tx.commit()?;
 
@@ -444,10 +475,15 @@ fn read_global(start: &Path) -> Result<Option<db::ProjectContext>> {
     }
 }
 
-fn find_doc_path(conn: &Connection, keys: [Option<&str>; 3]) -> Result<Option<(i64, String)>> {
-    let mut stmt = conn
-        .prepare("SELECT id, path FROM documents WHERE project_id = 1 AND path IN (?1, ?2, ?3)")?;
-    let mut rows = stmt.query(keys)?;
+fn find_doc_path<const N: usize>(
+    conn: &Connection,
+    keys: [Option<&str>; N],
+) -> Result<Option<(i64, String)>> {
+    let placeholders = ["?"; N].join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, path FROM documents WHERE project_id = 1 AND path IN ({placeholders})"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(keys))?;
     let result = rows
         .next()?
         .map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?)))
@@ -479,27 +515,36 @@ pub(super) fn resolve_doc_id(
         }
     }
     let argument = Path::new(ident);
-    let canonical = fs::canonicalize(start.join(argument));
-    let portable = root
-        .map(fs::canonicalize)
-        .transpose()?
-        .and_then(|root| match &canonical {
-            Ok(path) => path::repo_key(&root, path),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let supplied = fs::canonicalize(start).ok()?.join(argument);
-                path::relative_key(path::native_suffix(&supplied, &root)?)
-            }
-            Err(_) => None,
-        });
-    let canonical = canonical.as_ref().ok().map(|path| path.to_string_lossy());
-    // Looking up a relative string verbatim could select a different file
-    // at the checkout root when invoked from a subdirectory.
+    let canonical_root = root.map(fs::canonicalize).transpose()?;
+    let Some(location) =
+        path::lookup_location(start, root.zip(canonical_root.as_deref()), argument)?
+    else {
+        return Ok(None);
+    };
+    let key = |location: &Path| {
+        path::relative_key(path::native_suffix(location, canonical_root.as_deref()?)?)
+    };
+    let portable = key(&location);
+    // Only use canonicalization as alternate spelling for a direct source,
+    // never as a fallback that follows a redirect to a different document.
+    let direct = path::direct_path(&location)
+        .then(|| location.canonicalize().ok())
+        .flatten()
+        .filter(|_| path::direct_path(&location));
+    let direct_portable = direct.as_deref().and_then(key);
+    #[cfg(windows)]
+    let alternate = path::alternate_windows_spelling(&location);
+    #[cfg(not(windows))]
+    let alternate: Option<String> = None;
     Ok(find_doc_path(
         conn,
         [
-            (root.is_none() || argument.is_absolute()).then_some(ident),
-            canonical.as_deref(),
+            argument.is_absolute().then_some(ident),
+            location.to_str(),
+            alternate.as_deref(),
             portable.as_deref(),
+            direct.as_deref().and_then(Path::to_str),
+            direct_portable.as_deref(),
         ],
     )?
     .map(|(id, _)| id))

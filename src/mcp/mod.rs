@@ -560,22 +560,19 @@ impl MemhubServer {
         // the one write surface that hands memhub an entirely
         // agent-supplied filesystem path, so it is canonicalized and
         // checked against the repo root / [doc] allowed_dirs / deny_list
-        // independently, BEFORE calling into the CLI-shared
-        // `commands::doc::add` - which still accepts user-typed CLI sources
-        // outside the repo without applying the MCP allowlist or deny-list.
-        let confined_path = {
-            let ctx = crate::db::open_project(self.project_root()?).map_err(map_tool_error)?;
-            confine_doc_add_path(
-                &ctx.paths.repo_root,
-                &ctx.config.doc.allowed_dirs,
-                &ctx.config.deny_list.patterns,
-                std::path::Path::new(&params.file),
-            )
-            .map_err(map_tool_error)?
-        };
+        // independently. User-typed CLI ingestion keeps its own unrestricted
+        // source paths and legacy relocation scan; MCP reads only this source.
+        let ctx = crate::db::open_project(self.project_root()?).map_err(map_tool_error)?;
+        let confined_path = confine_doc_add_path(
+            &ctx.paths.repo_root,
+            &ctx.config.doc.allowed_dirs,
+            &ctx.config.deny_list.patterns,
+            std::path::Path::new(&params.file),
+        )
+        .map_err(map_tool_error)?;
 
-        let outcome = commands::doc::add(
-            self.project_root()?,
+        let outcome = commands::doc::add_confined(
+            ctx,
             &confined_path,
             params.title.as_deref(),
             &actor.normalized,
@@ -4372,5 +4369,63 @@ mod tests {
         };
         let message = err.message.to_string();
         assert!(message.contains("deny-list"), "unexpected error: {message}");
+    }
+
+    #[test]
+    fn mcp_doc_add_does_not_use_denied_files_as_relocation_evidence() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init::run(&repo).unwrap();
+        let old_root = temp.path().canonicalize().unwrap().join("old");
+        let ctx = db::open_project(&repo).unwrap();
+        let mut cfg = ctx.config.clone();
+        cfg.retrieval.mode = crate::config::RetrievalMode::Fts;
+        cfg.save(&ctx.paths.config_path).unwrap();
+        let server = MemhubServer::new(repo.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let witness = repo.join(".env");
+        let add = |file: &Path| {
+            runtime.block_on(server.doc_add_impl(
+                Parameters(DocAddParams {
+                    file: file.to_string_lossy().into_owned(),
+                    title: None,
+                }),
+                doc_add_actor(),
+            ))
+        };
+        for (file, text) in [
+            (".env", "disposable witness"),
+            ("first.md", "former first"),
+            ("second.md", "former second"),
+        ] {
+            ctx.conn
+                .execute(
+                    "INSERT INTO documents(path, title, content_hash, byte_len)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        old_root.join(file).to_str(),
+                        file,
+                        crate::retrieval::util::sha256_hex(text.as_bytes()),
+                        text.len(),
+                    ],
+                )
+                .unwrap();
+        }
+        std::fs::write(&witness, "disposable witness").unwrap();
+        let first = repo.join("first.md");
+        let second = repo.join("second.md");
+        std::fs::write(&first, "edited first").unwrap();
+        std::fs::write(&second, "edited second").unwrap();
+        let cli = commands::doc::add(&repo, &first, None, "test").unwrap_err();
+        assert!(cli.to_string().contains("repair-paths"));
+        assert!(add(&witness).err().unwrap().message.contains("deny-list"));
+        assert_eq!(add(&first).unwrap().0.status, "created");
+
+        std::fs::write(&witness, "different disposable contents").unwrap();
+        assert_eq!(add(&second).unwrap().0.status, "created");
+        assert_eq!(commands::doc::list(&repo).unwrap().len(), 5);
     }
 }

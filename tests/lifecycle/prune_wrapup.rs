@@ -34,32 +34,43 @@ fn refuse(f: &Fixture, request: &Value, error: &str) {
 
 #[test]
 fn doc_relocation_withdraws_a_previously_reviewed_wrapup_archive() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     fs::create_dir(f.repo.join("docs")).unwrap();
-    let source = f.repo.join("docs/guide.md");
-    fs::write(&source, "# Archived review must not win").unwrap();
+    fs::write(
+        f.repo.join("docs/guide.md"),
+        "# Archived review must not win",
+    )
+    .unwrap();
+    fs::write(f.repo.join("witness.md"), "# Unchanged root witness").unwrap();
     let doc = f.json(&["doc", "add", "--json", "docs/guide.md"]);
-    // Derive the missing key from the canonical file, as ingestion did.
-    // A raw macOS temp path can itself be a symlink (/var -> /private/var).
-    let canonical = source.canonicalize().unwrap();
-    let base = canonical.ancestors().nth(3).unwrap();
-    assert_eq!(base, f.temp.path().canonicalize().unwrap());
-    let old = base.join("vanished/docs/guide.md");
-    // Empty directories at the old location do not make this an archive.
+    f.ok(&["doc", "add", "witness.md"]);
+    let root = f.repo.canonicalize().unwrap();
+    let old = root.join("docs/guide.md");
+    for (id, path) in [(1, old.clone()), (2, root.join("witness.md"))] {
+        f.db()
+            .execute(
+                "UPDATE documents SET path = ?1 WHERE id = ?2",
+                params![path.to_str(), id],
+            )
+            .unwrap();
+    }
+    let moved = f.temp.path().join("moved");
+    fs::rename(&f.repo, &moved).unwrap();
+    f.repo = moved;
+    // Wrap-up requires the registered root to match; repair does not.
+    f.ok(&["doc", "ls"]);
     fs::create_dir_all(old.parent().unwrap()).unwrap();
-    f.db()
-        .execute(
-            "UPDATE documents SET path = ?1 WHERE id = 1",
-            [old.to_str()],
-        )
-        .unwrap();
+    let source = f.repo.join("docs/guide.md");
+    let witness = f.repo.join("witness.md");
     fs::remove_file(&source).unwrap();
+    fs::remove_file(&witness).unwrap();
     let prior = scan(&f);
     let item = row_item(&prior, "out_of_date_document", 1);
     assert_eq!(item["offer"]["actions"], json!(["keep", "archive"]));
     let approved = request(&prior, item, "archive");
 
     fs::write(source, "# Even edited contents count as a possible move").unwrap();
+    fs::write(witness, "# Unchanged root witness").unwrap();
     let current = scan(&f);
     let item = row_item(&current, "out_of_date_document", 1);
     assert_eq!(item["offer"]["actions"], json!(["keep"]));
@@ -67,7 +78,15 @@ fn doc_relocation_withdraws_a_previously_reviewed_wrapup_archive() {
     let shown = f.json(&["doc", "show", "1", "--json"]);
     assert_eq!(shown["path"], old.to_str().unwrap());
     assert_eq!(shown["title"], doc["title"]);
-    assert!(shown["archived_at"].is_null());
+    let archived_at: Option<String> = f
+        .db()
+        .query_row(
+            "SELECT archived_at FROM documents WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(archived_at.is_none());
 }
 
 #[test]
