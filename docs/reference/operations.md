@@ -329,6 +329,14 @@ documents nor changes the logical sync digest. Whole-DB snapshots carry
 it under the existing schema gate; a pre-0028 client cannot adopt a 0028
 snapshot. The shared migration adds the column to global stores too, but
 global maintenance does not write or use it.
+The first 0028 implementation tried to resolve persisted roots on
+maintained opens. Now it compares stored paths lexically, using alias
+mappings verified only from the current checkout, the process working
+directory if it resolves inside that checkout, and their ancestors.
+On macOS it also verifies the system alias `/var` when the checkout
+resolves under `/private/var`. It does not
+probe a persisted former root or contact an old drive or share to
+maintain the hint. An alias with no current evidence is not guessed.
 
 `sync check --diff` validates the audit cutoff against both actual
 databases. An incompatible cutoff returns null sides with an explicit
@@ -1316,9 +1324,18 @@ restrictions on every CLI doc action. Before, MCP matched only exact
 stored keys and a moved checkout could produce a second row. Now MCP
 also checks the authorized source's relative key and hash against legacy
 rows, or uses a matching registered former root for an edited source.
-It does not read other files for witnesses; it checks missingness only
-on otherwise matching, non-denied legacy paths and does not follow
-redirects. A reachable external source is not a move witness.
+It does not read other files for witnesses. Initially, this check could
+stat a matching historical path outside the allowed roots and test the
+deny list against its whole absolute path. Now it checks the deny list
+relative to the current checkout or matching configured allowlist root,
+and honors denials relative to a known former root without granting
+access to that root. A matching, non-denied historical key beneath the
+current or an allowlisted canonical root gets non-following metadata
+checks below that root only. The configured roots themselves may be
+canonicalized. A reachable allowlisted external source is not a move
+witness. Outside the authorized roots no historical file or directory
+is probed for relocation; stored evidence and the authorized input may
+still require the user to review a possible move before adding.
 
 Before portable keys, lossy absolute paths could silently replace native
 bytes. The first portable implementation instead required a fully UTF-8
@@ -1394,10 +1411,17 @@ content or a registered former root. CLI ingestion, doctor, prune and
 repair can also use other direct checkout sources to corroborate that
 root; MCP cannot. Read-only prune can use a still-recorded old root
 before any maintained command runs. A maintained open (even a refused
-add) keeps the hint available for a retry. The old file must be missing,
-but its parent directories need not be. Neither a matching basename nor a matching directory
-suffix on its own establishes that a file moved. Credible evidence withholds
-the archive offer or blocks duplicate ingestion, but neither command relinks
+add) keeps the hint available for a retry. For CLI relocation evidence
+and confirmation, the old file must be verifiably missing; the CLI can
+stat the old path but does not follow redirects for this check. Its
+parent directories need not be missing. CLI drift reads still use
+the directly recorded source, including an absolute external source.
+MCP cannot determine missingness outside its authorized roots, so a
+matching snapshot or known former root can cause a refusal even if an
+external source there still exists. Neither a matching basename nor a
+matching directory suffix on its own establishes that a file moved.
+Credible evidence withholds the archive offer or blocks duplicate
+ingestion, but neither command relinks
 a row. Even an explicitly supplied previous root does not override a competing
 credible claim.
 Inspect `doc repair-paths` and confirm only if the old root and proposed
@@ -2688,7 +2712,11 @@ that also applies to backup content reads, not to other identity callers.
 Prior IDs for these unavailable documents change only where identity is
 now observed. If the OS cannot supply an identity, the fingerprint still
 uses the available metadata and error; a replacement that changes none
-of that evidence cannot be detected. Missing-document, stale-fact and
+of that evidence cannot be detected. Before checkout-move detection,
+a missing document kept the same ID while its row and missing-file state
+stayed the same. Now a missing document identified as possibly relocated
+gets a different ID, so an older missing-file dismissal does not hide
+the new repair finding. Ordinarily missing document, stale-fact and
 idle-task IDs are unchanged from PR #455.
 Returning to exactly the dismissed state matches the same ID again.
 The scan does not prune or otherwise edit old dismissal records. It

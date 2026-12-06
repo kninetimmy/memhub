@@ -873,9 +873,26 @@ fn mcp_doc_add_refuses_credible_relocation_without_touching_the_snapshot() {
     use rusqlite::Connection;
     use std::fs;
 
-    for (edited, archived) in [(false, false), (true, false), (false, true)] {
+    let cases = [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+    ];
+    #[cfg(windows)]
+    let cases = cases.into_iter().chain([(true, false, true)]);
+    for (case, (edited, archived, alias)) in cases.into_iter().enumerate() {
         let temp = tempdir().unwrap();
-        let old = temp.path().join("old");
+        let parent = if alias {
+            // Deny rules must not match a host directory above either checkout.
+            let physical = temp.path().join("secrets");
+            fs::create_dir(&physical).unwrap();
+            let parent = temp.path().join("alias");
+            create_directory_alias(&physical, &parent);
+            parent
+        } else {
+            temp.path().to_owned()
+        };
+        let old = parent.join("old");
         fs::create_dir_all(old.join("docs")).unwrap();
         init::run(&old).unwrap();
         let paths = memhub::db::ProjectPaths::for_repo_root(&old);
@@ -898,7 +915,7 @@ fn mcp_doc_add_refuses_credible_relocation_without_touching_the_snapshot() {
             )
             .unwrap();
         }
-        let moved = temp.path().join("moved");
+        let moved = parent.join("moved");
         fs::rename(&old, &moved).unwrap();
         let source = moved.join(key);
         let conn = Connection::open(moved.join(".memhub/project.sqlite")).unwrap();
@@ -932,19 +949,34 @@ fn mcp_doc_add_refuses_credible_relocation_without_touching_the_snapshot() {
         };
         let before = snapshot();
         let mut server = LiveServer::with_args(&moved, &[]);
+        let roots = || -> (String, Option<String>) {
+            conn.query_row(
+                "SELECT root_path, former_document_root FROM projects",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
         for request_id in 2..4 {
+            let before_roots = roots();
             let reply = server.call(
                 request_id,
                 "doc_add",
                 json!({"file": source, "title": "Not applied"}),
             );
+            let label = format!(
+                "case={case} edited={edited} archived={archived} alias={alias} request={request_id} \
+                 source={source:?} expected_key={key:?} legacy_key={legacy:?} \
+                 db_root/hint before={before_roots:?} after={:?}",
+                roots()
+            );
             assert!(
                 reply["error"]["message"]
                     .as_str()
                     .is_some_and(|message| message.contains("repair-paths")),
-                "{reply}"
+                "{label}: {reply}"
             );
-            assert_eq!(snapshot(), before);
+            assert_eq!(snapshot(), before, "{label}");
         }
         if archived {
             conn.execute("UPDATE documents SET path = ?1", [key])
@@ -975,15 +1007,22 @@ fn mcp_doc_add_does_not_claim_a_reachable_external_or_a_denied_old_key() {
     fs::create_dir(&vendor).unwrap();
     init::run(&repo).unwrap();
     let paths = memhub::db::ProjectPaths::for_repo_root(&repo);
+    let private_scope = temp.path().join("restricted");
+    fs::create_dir_all(private_scope.join("secrets")).unwrap();
     let mut config = ProjectConfig::load(&paths.config_path).unwrap();
     config.retrieval.mode = RetrievalMode::Fts;
-    config.doc.allowed_dirs = vec![vendor.clone()];
+    config.doc.allowed_dirs = vec![vendor.clone(), private_scope.clone()];
     config.save(&paths.config_path).unwrap();
     let external = vendor.join("guide.md");
     fs::write(&external, "# Exact same text").unwrap();
     let old = doc::add(&repo, &external, None, "test").unwrap();
     let conn = Connection::open(&paths.db_path).unwrap();
-    let denied_old = temp.path().canonicalize().unwrap().join("secrets/other.md");
+    let denied_old = private_scope
+        .canonicalize()
+        .unwrap()
+        .join("secrets")
+        .join("other.md");
+    fs::write(&denied_old, "# Exact same text").unwrap();
     conn.execute(
         "INSERT INTO documents(path,title,content_hash,byte_len)
          SELECT ?1,title,content_hash,byte_len FROM documents WHERE id = ?2",
@@ -1001,6 +1040,37 @@ fn mcp_doc_add_does_not_claim_a_reachable_external_or_a_denied_old_key() {
     let reply = server.call(4, "doc_add", json!({"file": external}));
     assert_eq!(structured(&reply)["status"], "unchanged", "{reply}");
     assert_eq!(structured(&reply)["id"], old.doc_id);
+
+    // Both states of an unapproved historical source must give the same
+    // answer. The authorized input matches its stored snapshot and suffix.
+    let outside = temp.path().canonicalize().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let historical = outside.join("relocated.md");
+    let local = repo.join("relocated.md");
+    let text = "# Exact same text";
+    fs::write(&local, text).unwrap();
+    conn.execute(
+        "INSERT INTO documents(path,title,content_hash,byte_len)
+         SELECT ?1,title,content_hash,byte_len FROM documents WHERE id = ?2",
+        rusqlite::params![historical.to_str(), old.doc_id],
+    )
+    .unwrap();
+    for (id, reachable) in [(5, false), (6, true)] {
+        if reachable {
+            fs::write(&historical, text).unwrap();
+        }
+        let reply = server.call(id, "doc_add", json!({"file": local}));
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("repair-paths")),
+            "outside historical path reachable={reachable}: {reply}"
+        );
+    }
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 5, "both refusals left the rows alone");
 }
 
 #[cfg(unix)]

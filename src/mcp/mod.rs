@@ -561,8 +561,9 @@ impl MemhubServer {
         // agent-supplied filesystem path, so it is canonicalized and
         // checked against the repo root / [doc] allowed_dirs / deny_list
         // independently. User-typed CLI ingestion keeps its own unrestricted
-        // source paths and legacy relocation scan; MCP reads only this source
-        // and can test missingness only for a matching, non-denied legacy key.
+        // source paths and legacy relocation scan; MCP reads only this source.
+        // Relocation checks may stat other keys only inside the same policy's
+        // roots and deny rules; outside they use stored evidence only.
         let ctx = crate::db::open_project(self.project_root()?).map_err(map_tool_error)?;
         let deny =
             PathMatcher::from_patterns(&ctx.config.deny_list.patterns).map_err(map_tool_error)?;

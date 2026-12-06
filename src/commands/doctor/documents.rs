@@ -33,7 +33,11 @@ pub(super) fn check_sources(ctx: &db::ProjectContext) -> Result<Check> {
             unavailable += 1;
             if matches!(file, DocumentFile::Missing) && path.is_absolute() {
                 if moves.is_none() {
-                    moves = Some(MoveEvidence::inspect(&ctx.conn, &root, &protected)?);
+                    moves = Some(MoveEvidence::inspect(
+                        &ctx.conn,
+                        &ctx.paths.repo_root,
+                        &protected,
+                    )?);
                 }
                 let id = row.get(0)?;
                 if moves.as_ref().is_some_and(|moves| moves.possible_move(id)) {

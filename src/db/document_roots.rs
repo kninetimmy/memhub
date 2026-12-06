@@ -5,21 +5,77 @@ use std::path::{Component, Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::Result;
-use crate::fs_identity::{identifies_directory, native_suffix, same_path_spelling};
+use crate::fs_identity::{native_suffix, same_path_spelling};
 
 use super::migrations::DOCUMENT_FORMER_ROOT_MIGRATION;
 
-fn former_root(stored: &str, current: &Path) -> Option<PathBuf> {
+/// Translate only prefixes whose identity can be verified from the current
+/// checkout. A persisted path never supplies a filesystem lookup target.
+fn checkout_aliases(current: &Path, canonical: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut aliases = Vec::new();
+    let mut add = |trusted: &Path, physical: &Path| {
+        if !same_path_spelling(trusted, physical) {
+            for prefix in trusted.ancestors().filter(|p| p.is_absolute()) {
+                if let Ok(resolved) = prefix.canonicalize()
+                    && canonical.starts_with(&resolved)
+                    && !same_path_spelling(prefix, &resolved)
+                {
+                    aliases.push((prefix.to_owned(), resolved));
+                }
+            }
+        }
+    };
+    add(current, canonical);
+    // MCP pins the canonical repo. The process may still have been launched
+    // through an alias, including a junction or a substituted drive.
+    if let Ok(cwd) = std::env::current_dir()
+        && native_suffix(&cwd, canonical).is_none()
+        && !same_path_spelling(&cwd, current)
+        && let Ok(physical) = cwd.canonicalize()
+        && physical.starts_with(canonical)
+    {
+        add(&cwd, &physical);
+    }
+    // getcwd on macOS can lose this spelling even when TMPDIR used /var.
+    // Only verify the fixed system prefix of the trusted current checkout.
+    #[cfg(target_os = "macos")]
+    if canonical.starts_with("/private/var")
+        && std::fs::canonicalize("/var").is_ok_and(|path| path == Path::new("/private/var"))
+    {
+        aliases.push((PathBuf::from("/var"), PathBuf::from("/private/var")));
+    }
+    aliases
+}
+
+fn former_root(stored: &str, canonical: &Path, aliases: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
     let path = Path::new(stored);
     // Older opens stored lossy project paths. Do not use one as identity
     // evidence if it could have been converted from different native bytes.
-    // Do not rebase this evidence through a redirect to a different tree.
-    (!stored.contains('\u{fffd}')
-        && path.is_absolute()
-        && !path.components().any(|c| c == Component::ParentDir)
-        && !same_path_spelling(path, current)
-        && !identifies_directory(path, current))
-    .then(|| path.to_owned())
+    if stored.contains('\u{fffd}')
+        || !path.is_absolute()
+        || path.components().any(|c| c == Component::ParentDir)
+    {
+        return None;
+    }
+    let path = aliases
+        .iter()
+        .find_map(|(alias, physical)| {
+            let mut rebased = physical.clone();
+            for part in native_suffix(path, alias)?.components() {
+                let Component::Normal(name) = part else {
+                    return None;
+                };
+                // A component of verbatim Windows input must not reparse
+                // as a rooted path, stream, or multiple components.
+                if name.to_str()?.contains(['\\', '/', ':']) {
+                    return None;
+                }
+                rebased.push(name);
+            }
+            Some(rebased)
+        })
+        .unwrap_or_else(|| path.to_owned());
+    (!same_path_spelling(&path, canonical)).then_some(path)
 }
 
 pub(super) fn upsert_repo_project(conn: &mut Connection, root: &Path) -> Result<()> {
@@ -37,13 +93,14 @@ pub(super) fn upsert_repo_project(conn: &mut Connection, root: &Path) -> Result<
         && (previous.as_str() != root_text || retained_before.is_some())
     {
         let canonical_root = root.canonicalize()?;
+        let aliases = checkout_aliases(root, &canonical_root);
         let former: Vec<_> = [
             (previous.as_str() != root_text).then_some(previous.as_str()),
             retained_before.as_deref(),
         ]
         .into_iter()
         .flatten()
-        .filter_map(|value| former_root(value, &canonical_root))
+        .filter_map(|value| former_root(value, &canonical_root, &aliases))
         .collect();
         if !former.is_empty() {
             let mut needed = vec![false; former.len()];
@@ -77,7 +134,11 @@ pub(super) fn upsert_repo_project(conn: &mut Connection, root: &Path) -> Result<
 
 /// A read-only scan may see the old `root_path` before any maintained open,
 /// and can also run against supported schemas older than the saved hint.
-pub(crate) fn former_document_roots(conn: &Connection, current: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn former_document_roots(
+    conn: &Connection,
+    current: &Path,
+    canonical: &Path,
+) -> Result<Vec<PathBuf>> {
     let registered: Option<String> = conn
         .query_row("SELECT root_path FROM projects WHERE id = 1", [], |r| {
             r.get(0)
@@ -99,9 +160,10 @@ pub(crate) fn former_document_roots(conn: &Connection, current: &Path) -> Result
     } else {
         None
     };
+    let aliases = checkout_aliases(current, canonical);
     Ok([registered, saved]
         .into_iter()
         .flatten()
-        .filter_map(|path| former_root(&path, current))
+        .filter_map(|path| former_root(&path, canonical, &aliases))
         .collect())
 }

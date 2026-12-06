@@ -215,7 +215,31 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
 
 #[test]
 fn doc_relocation_registered_root_survives_refused_adds_and_maintenance() {
+    check_registered_root_survives(Fixture::new(), false);
+}
+
+#[cfg(windows)]
+#[test]
+fn doc_relocation_registered_alias_survives_refused_adds_and_maintenance() {
     let mut f = Fixture::new();
+    let physical = f.temp.path().join("physical");
+    let alias = f.temp.path().join("alias");
+    fs::create_dir(&physical).unwrap();
+    assert!(
+        f.command("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&alias)
+            .arg(&physical)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::rename(&f.repo, physical.join("old")).unwrap();
+    f.repo = alias.join("old");
+    check_registered_root_survives(f, true);
+}
+
+fn check_registered_root_survives(mut f: Fixture, aliased: bool) {
     let key = "only.md";
     fs::write(f.repo.join(key), "# Original snapshot").unwrap();
     let id = add(&f, key)["id"].as_i64().unwrap();
@@ -231,8 +255,17 @@ fn doc_relocation_registered_root_survives_refused_adds_and_maintenance() {
             )
             .unwrap()
     };
+    if aliased {
+        // Set the pre-move metadata explicitly even if a process rewrites
+        // the spelling it used to start in the checkout.
+        f.db()
+            .execute("UPDATE projects SET root_path = ?1", [f.repo.to_str()])
+            .unwrap();
+    }
     let originally_registered = roots(&f);
-    move_checkout(&mut f, "moved");
+    let moved = f.repo.with_file_name("moved");
+    fs::rename(&f.repo, &moved).unwrap();
+    f.repo = moved;
     fs::write(f.repo.join(key), "# Edited, no other snapshot witness").unwrap();
 
     let keep_only = |f: &Fixture| {
@@ -256,7 +289,12 @@ fn doc_relocation_registered_root_survives_refused_adds_and_maintenance() {
             fs::canonicalize(current).unwrap(),
             f.repo.canonicalize().unwrap()
         );
-        assert_eq!(saved.as_deref(), Some(originally_registered.0.as_str()));
+        let hint = if aliased {
+            former.to_str().unwrap()
+        } else {
+            originally_registered.0.as_str()
+        };
+        assert_eq!(saved.as_deref(), Some(hint));
         f.ok(&["status", "--json"]);
         assert!(
             document_sources(&f)["message"]

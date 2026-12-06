@@ -310,12 +310,13 @@ fn ingest_repo(
         let moves = match confined {
             Some(deny) => MoveEvidence::inspect_authorized(
                 &tx,
-                &root,
+                &ctx.paths.repo_root,
                 &key,
                 &sha256_hex(content.as_bytes()),
                 deny,
+                &ctx.config.doc.allowed_dirs,
             )?,
-            None => MoveEvidence::inspect(&tx, &root, &[])?,
+            None => MoveEvidence::inspect(&tx, &ctx.paths.repo_root, &[])?,
         };
         if let Some(id) = moves.blocked_add(&key) {
             return Err(crate::MemhubError::InvalidInput(format!(

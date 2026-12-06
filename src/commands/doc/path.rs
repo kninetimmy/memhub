@@ -151,6 +151,21 @@ pub(super) fn missing_source(path: &Path) -> bool {
     false
 }
 
+/// The root is already authorized and canonical. Check only entries
+/// beneath it, without using a stored path to walk through a redirect.
+pub(super) fn missing_source_below(root: &Path, key: &str) -> bool {
+    let mut path = root.to_owned();
+    for part in key.split('/') {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !is_link_or_reparse_point(&meta) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Construct a filesystem path without interpreting a relative key as a
 /// Windows prefix or allowing it to walk out of the checkout.
 pub(in crate::commands) fn recorded_path(root: &Path, path: &Path) -> Option<PathBuf> {

@@ -19,7 +19,8 @@ use crate::retrieval::util::sha256_hex;
 use crate::{MemhubError, Result};
 
 use super::path::{
-    DocumentFile, document_file, missing_source, protected_project_files, relative_key,
+    DocumentFile, document_file, missing_source, missing_source_below, protected_project_files,
+    relative_key,
 };
 
 pub(in crate::commands) const LEGACY_MOVE_HINT: &str =
@@ -42,6 +43,7 @@ enum Witness<'a> {
         key: &'a str,
         hash: &'a str,
         deny: &'a PathMatcher,
+        allowed_dirs: &'a [PathBuf],
     },
 }
 
@@ -67,16 +69,28 @@ impl MoveEvidence {
         key: &str,
         hash: &str,
         deny: &PathMatcher,
+        allowed_dirs: &[PathBuf],
     ) -> Result<Self> {
-        Self::collect(conn, root, Witness::Authorized { key, hash, deny })
+        Self::collect(
+            conn,
+            root,
+            Witness::Authorized {
+                key,
+                hash,
+                deny,
+                allowed_dirs,
+            },
+        )
     }
 
     fn collect(conn: &Connection, root: &Path, witness: Witness<'_>) -> Result<Self> {
-        let root = root.canonicalize()?;
-        let former = db::former_document_roots(conn, &root)?;
+        let canonical = root.canonicalize()?;
+        let former = db::former_document_roots(conn, root, &canonical)?;
+        let root = canonical;
         let mut evidence = Self::default();
         let mut candidates = Vec::new();
         let mut local_protected = None;
+        let mut allowed = None;
         let mut stmt =
             conn.prepare("SELECT id, path, content_hash FROM documents WHERE project_id = 1")?;
         let mut rows = stmt.query([])?;
@@ -95,25 +109,57 @@ impl MoveEvidence {
             let mut missing = None;
             for (old_root, key) in old_suffixes(&root, path) {
                 let known_root = former.iter().any(|root| same_path_spelling(old_root, root));
-                if let Witness::Authorized {
-                    key: target,
-                    hash,
-                    deny,
-                } = witness
-                    && (key != target
-                        || (!known_root && hash != stored_hash)
-                        || deny.is_denied(&stored_path.replace('\\', "/")))
-                {
-                    continue;
-                }
-                // Only stat a legacy source once it could claim the
-                // authorized target; do not read it or follow links.
-                if !*missing.get_or_insert_with(|| missing_source(path)) {
-                    break;
-                }
                 let matches_hash = match witness {
-                    Witness::Authorized { hash, .. } => hash == stored_hash,
+                    Witness::Authorized {
+                        key: target,
+                        hash,
+                        deny,
+                        allowed_dirs,
+                    } => {
+                        if key != target || (!known_root && hash != stored_hash) {
+                            continue;
+                        }
+                        // A known former checkout is a deny scope, not an
+                        // authorization to contact its filesystem.
+                        if former.iter().any(|former| {
+                            native_suffix(path, former).is_some_and(|suffix| {
+                                deny.is_denied(&suffix.to_string_lossy().replace('\\', "/"))
+                            })
+                        }) {
+                            continue;
+                        }
+                        let scope = native_suffix(path, &root)
+                            .map(|suffix| (&root, suffix))
+                            .or_else(|| {
+                                allowed
+                                    .get_or_insert_with(|| {
+                                        allowed_dirs
+                                            .iter()
+                                            .filter_map(|dir| dir.canonicalize().ok())
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .iter()
+                                    .find_map(|dir| {
+                                        native_suffix(path, dir).map(|suffix| (dir, suffix))
+                                    })
+                            });
+                        if let Some((dir, suffix)) = scope {
+                            let Some(relative) = relative_key(suffix) else {
+                                continue;
+                            };
+                            if deny.is_denied(&relative) || !missing_source_below(dir, &relative) {
+                                continue;
+                            }
+                        }
+                        // Outside authorized roots the old source may be
+                        // reachable or missing. Use stored evidence and the
+                        // requested bytes; only explicit repair may resolve it.
+                        hash == stored_hash
+                    }
                     Witness::Checkout(protected) => {
+                        if !*missing.get_or_insert_with(|| missing_source(path)) {
+                            break;
+                        }
                         if protected.is_empty() && local_protected.is_none() {
                             local_protected = Some(protected_project_files(
                                 &ProjectPaths::for_repo_root(&root),
@@ -202,8 +248,8 @@ pub fn repair_paths(
     confirm: Option<&str>,
     actor: &str,
 ) -> Result<RepairReport> {
-    let root = db::discover_paths(start)?.repo_root.canonicalize()?;
-    let paths = ProjectPaths::for_repo_root(&root);
+    let root = db::discover_paths(start)?.repo_root;
+    let paths = ProjectPaths::for_repo_root(&root.canonicalize()?);
     let binding = LocalDatabaseBinding::read(&paths)?;
     require_local_sidecars(&paths)?;
     let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW
@@ -226,7 +272,14 @@ pub fn repair_paths(
     }
     // SQLite may have materialized sidecars while opening this snapshot.
     let protected = protected_project_files(&paths)?;
-    let mut report = plan(&tx, root, previous_root, &protected, &binding.fingerprint)?;
+    let mut report = plan(
+        &tx,
+        &root,
+        paths.repo_root.clone(),
+        previous_root,
+        &protected,
+        &binding.fingerprint,
+    )?;
     if let Some(confirm) = confirm {
         if report.confirmation.as_deref() != Some(confirm) {
             return Err(invalid(
@@ -282,6 +335,7 @@ fn require_local_sidecars(paths: &ProjectPaths) -> Result<()> {
 
 fn plan(
     conn: &Connection,
+    root: &Path,
     checkout: PathBuf,
     explicit_root: Option<&Path>,
     protected: &[FileIdentity],
@@ -323,7 +377,7 @@ fn plan(
         mut observed,
         inferred_roots,
         claims,
-    } = MoveEvidence::inspect(conn, &checkout, protected)?;
+    } = MoveEvidence::inspect(conn, root, protected)?;
     let previous_root = explicit_root
         .clone()
         .or_else(|| (inferred_roots.len() == 1).then(|| inferred_roots.first().unwrap().clone()));
