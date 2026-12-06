@@ -1,6 +1,46 @@
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
+
+/// A vanished Windows root cannot be canonicalized. Match DOS/UNC roots
+/// to their extended-length spelling without folding directory components.
+pub(crate) fn native_suffix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
+        let mut path = path.components();
+        for expected in root.components() {
+            let actual = path.next()?;
+            if actual == expected {
+                continue;
+            }
+            match (actual, expected) {
+                (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+                    (Disk(x) | VerbatimDisk(x), Disk(y) | VerbatimDisk(y)) if x == y => {}
+                    (UNC(s, p) | VerbatimUNC(s, p), UNC(t, q) | VerbatimUNC(t, q))
+                        if s == t && p == q => {}
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        Some(path.as_path())
+    }
+    #[cfg(not(windows))]
+    path.strip_prefix(root).ok()
+}
+
+pub(crate) fn same_path_spelling(a: &Path, b: &Path) -> bool {
+    native_suffix(a, b).is_some_and(|suffix| suffix.as_os_str().is_empty())
+}
+
+/// `root` is the verified directory. Accept alternate filesystem spellings
+/// only with positive identity evidence, not just matching path suffixes.
+pub(crate) fn identifies_directory(path: &Path, root: &Path) -> bool {
+    !path.components().any(|part| part == Component::ParentDir)
+        && (fs::canonicalize(path).is_ok_and(|canonical| canonical == root)
+            || matches!((file_identity(path), file_identity(root)), (Ok(a), Ok(b)) if a == b))
+}
 
 pub(crate) fn is_link_or_reparse_point(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]

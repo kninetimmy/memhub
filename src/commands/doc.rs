@@ -23,7 +23,9 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::Result;
+use crate::config::PathMatcher;
 use crate::db;
+use crate::fs_identity::native_suffix;
 use crate::models::{DocChunk, Document};
 use crate::retrieval::util::sha256_hex;
 
@@ -75,9 +77,15 @@ fn prepare_doc(file: &Path, title: Option<&str>) -> Result<PreparedDoc> {
     let content = fs::read_to_string(file).map_err(|e| {
         crate::MemhubError::InvalidInput(format!("cannot read {}: {e}", file.display()))
     })?;
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let path_str = canonical.to_string_lossy().into_owned();
+    let canonical = file.canonicalize()?;
+    let path_str = utf8_absolute_key(&canonical)?;
     Ok(prepare_snapshot(content, &canonical, path_str, title))
+}
+
+fn utf8_absolute_key(path: &Path) -> Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        crate::MemhubError::InvalidInput("an absolute document key requires a UTF-8 path".into())
+    })
 }
 
 fn prepare_snapshot(
@@ -263,22 +271,22 @@ pub fn add(start: &Path, file: &Path, title: Option<&str>, actor: &str) -> Resul
         content,
         title,
         actor,
-        true,
+        None,
     )
 }
 
-/// MCP's path policy authorized this source, not other paths in the document
-/// registry. Keep relocation probing out of this ingestion path.
+/// MCP's policy authorized these bytes, not other potential checkout witnesses.
 pub(crate) fn add_confined(
     ctx: db::ProjectContext,
     canonical: &Path,
     title: Option<&str>,
     actor: &str,
+    deny: &PathMatcher,
 ) -> Result<DocAddOutcome> {
     let content = fs::read_to_string(canonical).map_err(|e| {
         crate::MemhubError::InvalidInput(format!("cannot read {}: {e}", canonical.display()))
     })?;
-    ingest_repo(ctx, canonical, content, title, actor, false)
+    ingest_repo(ctx, canonical, content, title, actor, Some(deny))
 }
 
 fn ingest_repo(
@@ -287,37 +295,40 @@ fn ingest_repo(
     content: String,
     title: Option<&str>,
     actor: &str,
-    inspect_moves: bool,
+    confined: Option<&PathMatcher>,
 ) -> Result<DocAddOutcome> {
     let root = ctx.paths.repo_root.canonicalize()?;
-    let absolute = canonical
-        .to_str()
-        .ok_or_else(|| crate::MemhubError::InvalidInput("document path is not UTF-8".into()))?;
     let portable = path::repo_key(&root, canonical);
     let mode = ctx.config.retrieval.mode;
     let tx = ctx.conn.transaction()?;
-    let (selected, stored_key) = match find_doc_path(&tx, [portable.as_deref(), Some(absolute)])? {
+    let exact = find_doc_path(&tx, [portable.as_deref(), canonical.to_str()])?;
+    let (selected, stored_key) = if let Some((id, key)) = exact {
         // An existing absolute key still identifies the same row. A normal
         // refresh does not change it, even if the file is inside the repo.
-        Some((id, path)) => (Some(id), path),
-        None => {
-            let key = if canonical.starts_with(&root) {
-                let key = portable.ok_or_else(|| {
-                    crate::MemhubError::InvalidInput("document path is not portable".into())
-                })?;
-                if inspect_moves
-                    && let Some(id) = MoveEvidence::inspect(&tx, &root, &[])?.blocked_add(&key)
-                {
-                    return Err(crate::MemhubError::InvalidInput(format!(
-                        "document #{id}: {LEGACY_MOVE_HINT}"
-                    )));
-                }
-                key
-            } else {
-                absolute.to_owned()
-            };
-            (None, key)
+        (Some(id), key)
+    } else if let Some(key) = portable {
+        let moves = match confined {
+            Some(deny) => MoveEvidence::inspect_authorized(
+                &tx,
+                &root,
+                &key,
+                &sha256_hex(content.as_bytes()),
+                deny,
+            )?,
+            None => MoveEvidence::inspect(&tx, &root, &[])?,
+        };
+        if let Some(id) = moves.blocked_add(&key) {
+            return Err(crate::MemhubError::InvalidInput(format!(
+                "document #{id}: {LEGACY_MOVE_HINT}"
+            )));
         }
+        (None, key)
+    } else if canonical.starts_with(&root) {
+        return Err(crate::MemhubError::InvalidInput(
+            "document path is not portable".into(),
+        ));
+    } else {
+        (None, utf8_absolute_key(canonical)?)
     };
     let doc = prepare_snapshot(content, canonical, stored_key, title);
     let r = ingest_in_tx(&tx, &doc, actor, mode, selected)?;
@@ -521,9 +532,8 @@ pub(super) fn resolve_doc_id(
     else {
         return Ok(None);
     };
-    let key = |location: &Path| {
-        path::relative_key(path::native_suffix(location, canonical_root.as_deref()?)?)
-    };
+    let key =
+        |location: &Path| path::relative_key(native_suffix(location, canonical_root.as_deref()?)?);
     let portable = key(&location);
     // Only use canonicalization as alternate spelling for a direct source,
     // never as a fallback that follows a redirect to a different document.

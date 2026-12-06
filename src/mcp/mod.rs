@@ -561,12 +561,15 @@ impl MemhubServer {
         // agent-supplied filesystem path, so it is canonicalized and
         // checked against the repo root / [doc] allowed_dirs / deny_list
         // independently. User-typed CLI ingestion keeps its own unrestricted
-        // source paths and legacy relocation scan; MCP reads only this source.
+        // source paths and legacy relocation scan; MCP reads only this source
+        // and can test missingness only for a matching, non-denied legacy key.
         let ctx = crate::db::open_project(self.project_root()?).map_err(map_tool_error)?;
+        let deny =
+            PathMatcher::from_patterns(&ctx.config.deny_list.patterns).map_err(map_tool_error)?;
         let confined_path = confine_doc_add_path(
             &ctx.paths.repo_root,
             &ctx.config.doc.allowed_dirs,
-            &ctx.config.deny_list.patterns,
+            &deny,
             std::path::Path::new(&params.file),
         )
         .map_err(map_tool_error)?;
@@ -576,6 +579,7 @@ impl MemhubServer {
             &confined_path,
             params.title.as_deref(),
             &actor.normalized,
+            &deny,
         )
         .map_err(map_tool_error)?;
 
@@ -2724,7 +2728,7 @@ impl From<commands::metrics::MetricsToolData> for MetricsToolResponse {
 fn confine_doc_add_path(
     repo_root: &Path,
     allowed_dirs: &[PathBuf],
-    deny_patterns: &[String],
+    deny: &PathMatcher,
     candidate: &Path,
 ) -> std::result::Result<PathBuf, MemhubError> {
     let canonical = candidate.canonicalize().map_err(|err| {
@@ -2759,10 +2763,9 @@ fn confine_doc_add_path(
         )));
     };
 
-    let matcher = PathMatcher::from_patterns(deny_patterns)?;
     let relative = canonical.strip_prefix(&root).unwrap_or(&canonical);
     let relative_str = relative.to_string_lossy().replace('\\', "/");
-    if matcher.is_denied(&relative_str) {
+    if deny.is_denied(&relative_str) {
         return Err(MemhubError::InvalidInput(format!(
             "doc_add: '{}' matches the deny-list",
             candidate.display()

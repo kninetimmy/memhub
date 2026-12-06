@@ -1,6 +1,9 @@
+mod document_roots;
 mod migrations;
+pub(crate) use document_roots::former_document_roots;
 pub(crate) use migrations::{
-    MEMORY_LIFECYCLE_MIGRATION, PRUNE_DISMISSALS_MIGRATION, ledger_schema,
+    DOCUMENT_FORMER_ROOT_MIGRATION, MEMORY_LIFECYCLE_MIGRATION, PRUNE_DISMISSALS_MIGRATION,
+    ledger_schema,
 };
 pub mod registry;
 
@@ -104,7 +107,7 @@ fn init_project_inner(
     let config = ProjectConfig::load(&paths.config_path)?;
     let mut conn = open_connection(&paths.db_path)?;
     let migrations_applied = migrate(&mut conn, &paths)?;
-    upsert_project(&conn, repo_root)?;
+    document_roots::upsert_repo_project(&mut conn, repo_root)?;
 
     let result = InitResult {
         config_created,
@@ -171,7 +174,7 @@ pub fn open_project(start: &Path) -> Result<ProjectContext> {
     let config = ProjectConfig::load(&paths.config_path)?;
     let mut conn = open_connection(&paths.db_path)?;
     let _ = migrate(&mut conn, &paths)?;
-    upsert_project(&conn, &paths.repo_root)?;
+    document_roots::upsert_repo_project(&mut conn, &paths.repo_root)?;
 
     // Self-maintaining machine-wide upgrade registry (decision 96).
     // Best-effort, debounced, and a no-op unless a machine-global store

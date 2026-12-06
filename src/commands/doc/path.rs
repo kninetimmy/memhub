@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use crate::db::ProjectPaths;
 use crate::fs_identity::{
-    FileIdentity, entry_identity, file_identity, file_info_from_handle, is_link_or_reparse_point,
-    open_direct_file,
+    FileIdentity, entry_identity, file_identity, file_info_from_handle, identifies_directory,
+    is_link_or_reparse_point, native_suffix, open_direct_file,
 };
 use crate::retrieval::util::sha256_hex;
 
@@ -50,34 +50,6 @@ pub(in crate::commands) fn repo_key(root: &Path, canonical: &Path) -> Option<Str
     relative_key(canonical.strip_prefix(root).ok()?)
 }
 
-/// A vanished Windows root cannot be canonicalized. Match DOS/UNC roots
-/// to their extended-length spelling without folding directory components.
-pub(super) fn native_suffix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
-    #[cfg(windows)]
-    {
-        use std::path::Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
-        let mut path = path.components();
-        for expected in root.components() {
-            let actual = path.next()?;
-            if actual == expected {
-                continue;
-            }
-            match (actual, expected) {
-                (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
-                    (Disk(x) | VerbatimDisk(x), Disk(y) | VerbatimDisk(y)) if x == y => {}
-                    (UNC(s, p) | VerbatimUNC(s, p), UNC(t, q) | VerbatimUNC(t, q))
-                        if s == t && p == q => {}
-                    _ => return None,
-                },
-                _ => return None,
-            }
-        }
-        Some(path.as_path())
-    }
-    #[cfg(not(windows))]
-    path.strip_prefix(root).ok()
-}
-
 /// Resolve a lookup's location, not the current target of a link at that
 /// location. Only the trusted caller directory and project root are anchors.
 pub(super) fn lookup_location(
@@ -87,8 +59,18 @@ pub(super) fn lookup_location(
 ) -> std::io::Result<Option<PathBuf>> {
     let (mut location, tail) = if argument.is_absolute() {
         root.and_then(|(supplied, canonical)| {
-            let tail =
-                native_suffix(argument, canonical).or_else(|| native_suffix(argument, supplied))?;
+            let tail = native_suffix(argument, canonical)
+                .or_else(|| native_suffix(argument, supplied))
+                .or_else(|| {
+                    // Walk from the outermost prefix and stop at the real
+                    // repo root; never resolve the path below that anchor.
+                    let prefixes: Vec<_> = argument.ancestors().skip(1).collect();
+                    prefixes.into_iter().rev().find_map(|prefix| {
+                        identifies_directory(prefix, canonical)
+                            .then(|| argument.strip_prefix(prefix).ok())
+                            .flatten()
+                    })
+                })?;
             Some((canonical.to_owned(), tail))
         })
         .unwrap_or_else(|| (PathBuf::new(), argument))

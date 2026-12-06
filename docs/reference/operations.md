@@ -112,7 +112,8 @@ On the 0026 base binary, `review stale` automatically migrated a supported
 pre-0026 repo DB (for example, 0025) to 0026 before reporting, taking the
 usual pre-migration copy for an initialized DB. Now both scan entry points
 refuse pre-0026 schemas and point to `memhub upgrade`; neither migrates
-nor creates or replaces that copy. Schema 0026 or 0027 can be scanned as is.
+nor creates or replaces that copy. Before the former-root column, schemas
+0026 and 0027 could be scanned as is; both still can, and so can 0028.
 Before, `review stale` seeded a missing `config.toml` during its maintained
 open. Both scan entry points now use `config.example.toml` in place when
 the live config is absent, or the built-in defaults when both are absent.
@@ -318,6 +319,16 @@ An empty table does not change the pre-0027 digest or baseline. Other
 memory, audit-cutoff rules, and schema/checksum/confirmation gates are
 unchanged. `sync check --diff` shows dismissals as inserts into
 `prune_dismissals` when the audit cutoff is comparable.
+
+**Document former-root hint (#492).** Before 0028, the project upsert
+discarded the previous `projects.root_path`. Now a maintained repo open
+still records the current root and, in the same transaction, retains
+at most one former root while legacy absolute keys remain beneath it.
+The hint is project metadata, not a root history, and neither rewrites
+documents nor changes the logical sync digest. Whole-DB snapshots carry
+it under the existing schema gate; a pre-0028 client cannot adopt a 0028
+snapshot. The shared migration adds the column to global stores too, but
+global maintenance does not write or use it.
 
 `sync check --diff` validates the audit cutoff against both actual
 databases. An incompatible cutoff returns null sides with an explicit
@@ -1287,6 +1298,10 @@ root, or use a document ID for lookup from any subdirectory. Before,
 lookup could follow a redirected path to another stored snapshot. Now
 `show`, `rm`, `archive` and `unarchive` use the named location, not the
 redirect's target. This also applies to machine-global `show` and `rm`.
+For every repo lookup verb, an absolute path through an alias of the
+checkout works once the prefix is verified to identify the checkout.
+That verification never follows a redirect below the checkout root to
+select a different row.
 If both a portable and an absolute row match that
 location, lookup refuses and asks for an ID. Ingestion still resolves
 the source file under its own access rules. Before, a readable repo
@@ -1297,15 +1312,34 @@ exact reachable legacy absolute key still refreshes in place, even for
 such a name; ordinary ingestion does not rewrite it. CLI ingestion still
 accepts external files; all calls to MCP `doc_add` must satisfy its existing
 root/allowlist and deny-list checks. Those are MCP ingestion restrictions, not
-restrictions on every CLI doc action. MCP checks exact stored keys but does
-not probe other source files for checkout moves; use the CLI to check for
-legacy relocations before adding from a moved checkout.
+restrictions on every CLI doc action. Before, MCP matched only exact
+stored keys and a moved checkout could produce a second row. Now MCP
+also checks the authorized source's relative key and hash against legacy
+rows, or uses a matching registered former root for an edited source.
+It does not read other files for witnesses; it checks missingness only
+on otherwise matching, non-denied legacy paths and does not follow
+redirects. A reachable external source is not a move witness.
+
+Before portable keys, lossy absolute paths could silently replace native
+bytes. The first portable implementation instead required a fully UTF-8
+absolute path for repo ingestion, even if only the checkout parent used
+non-UTF-8 bytes. Now only
+the relative components need to be UTF-8 for a new portable key
+(the ban on `:` and native separator lookalikes still applies).
+New absolute keys, including CLI and allowlisted MCP external sources
+and all global docs, require a canonical UTF-8 path. An exact UTF-8
+legacy absolute key still works; ingestion does not match a non-UTF-8
+source to its lossy spelling. Older lossy keys cannot recover the
+original bytes; use the document ID to identify the stored snapshot.
 
 `memhub doc repair-paths` previews path-only changes for missing legacy
-absolute sources, including archived rows. It infers a previous root only
-when exact same-suffix paths matching stored snapshot hashes point to
-a single root. Use an absolute `--previous-root "<path>"` if you know
-the old root or inference cannot select one. The old root may be a parent
+absolute sources, including archived rows. Before registered root evidence,
+inference used exact same-suffix paths matching stored snapshot hashes.
+Now a matching registered former root can also establish the mapping for
+an edited source. Inference still needs a single candidate root, and
+applying the mapping still needs explicit confirmation. Use an absolute
+`--previous-root "<path>"` if you know the old root or inference cannot
+select one. The old root may be a parent
 or child of the current checkout, but not the checkout itself. Legacy keys
 and the supplied root must use this platform's native absolute path syntax.
 The preview shows the old path and proposed checkout-relative key, and marks
@@ -1353,11 +1387,15 @@ path: to restore and re-ingest it, first run `memhub doc unarchive
 applies to both CLI and MCP ingestion, not just the prune hint.
 
 Before checkout-relative paths, a missing absolute path could be offered for
-archive even if the source had moved with the repo; CLI `doc add` at the new
-path could create a second row. Now the two commands share the same evidence:
-an exact suffix with matching snapshot content or a former root corroborated
-by another matching snapshot. The old file must be missing, but its parent
-directories need not be. Neither a matching basename nor a matching directory
+archive even if the source had moved with the repo; `doc add` at the new
+path could create a second row. All repo ingestion and prune share the
+same rule: the exact suffix must match, with corroboration from snapshot
+content or a registered former root. CLI ingestion, doctor, prune and
+repair can also use other direct checkout sources to corroborate that
+root; MCP cannot. Read-only prune can use a still-recorded old root
+before any maintained command runs. A maintained open (even a refused
+add) keeps the hint available for a retry. The old file must be missing,
+but its parent directories need not be. Neither a matching basename nor a matching directory
 suffix on its own establishes that a file moved. Credible evidence withholds
 the archive offer or blocks duplicate ingestion, but neither command relinks
 a row. Even an explicitly supplied previous root does not override a competing
@@ -1365,7 +1403,8 @@ credible claim.
 Inspect `doc repair-paths` and confirm only if the old root and proposed
 destinations are correct. A lone edited legacy document with no known previous
 root is indistinguishable from an unrelated missing external document with the
-same suffix.
+same suffix. Supply `--previous-root` if you know the mapping and the
+one saved root or the available snapshot evidence cannot establish it.
 
 **Stale facts in review and wrap-up.** Before prune review, `memhub review
 stale` suggested `memhub fact verify` for facts past the horizon that
@@ -2653,7 +2692,7 @@ of that evidence cannot be detected. Missing-document, stale-fact and
 idle-task IDs are unchanged from PR #455.
 Returning to exactly the dismissed state matches the same ID again.
 The scan does not prune or otherwise edit old dismissal records. It
-reads schema 0026 or 0027 without applying migrations. `dismiss` skips
+reads schema 0026, 0027 or 0028 without applying migrations. `dismiss` skips
 open maintenance, including proposal expiry. On schema 0026 only, a
 valid dismissal adds dismissal storage using the standard migration backup.
 `status` retains the ordinary maintained open. Dismissal audit entries
@@ -2723,7 +2762,10 @@ directory and could create or update a different row. Now the restriction to
 a direct UTF-8 source and exact row still applies to every re-ingest offer,
 including wrap-up. The row key can also be checkout-relative. The manual
 command uses the resolved absolute source so it targets the same file from
-any subdirectory; a noncanonical alias is still evidence only.
+any subdirectory; a noncanonical alias is still evidence only. If a
+portable key resolves through a non-UTF-8 checkout parent, prune can
+check the file but cannot emit that absolute command. Use the portable
+key from the checkout root for a separate `doc add`.
 
 These categories share the 25-item per-category cap, overflow counts and
 source-state dismissal identifiers. Both rows' stored state participates

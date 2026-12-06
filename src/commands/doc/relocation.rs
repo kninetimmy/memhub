@@ -9,14 +9,17 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::Serialize;
 
 use crate::commands::prune::LocalDatabaseBinding;
+use crate::config::PathMatcher;
 use crate::db::{self, ProjectPaths};
-use crate::fs_identity::{FileIdentity, file_info, is_link_or_reparse_point};
+use crate::fs_identity::{
+    FileIdentity, file_info, identifies_directory, is_link_or_reparse_point, native_suffix,
+    same_path_spelling,
+};
 use crate::retrieval::util::sha256_hex;
 use crate::{MemhubError, Result};
 
 use super::path::{
-    DocumentFile, document_file, missing_source, native_suffix, protected_project_files,
-    relative_key,
+    DocumentFile, document_file, missing_source, protected_project_files, relative_key,
 };
 
 pub(in crate::commands) const LEGACY_MOVE_HINT: &str =
@@ -26,15 +29,20 @@ pub(in crate::commands) const LEGACY_MOVE_HINT: &str =
 /// the checkout. The old source must be missing, not every parent directory.
 fn old_suffixes<'a>(root: &Path, old: &'a Path) -> impl Iterator<Item = (&'a Path, String)> {
     old.ancestors().skip(1).filter_map(move |ancestor| {
-        if !ancestor.is_absolute() || same_root(root, ancestor) {
+        if !ancestor.is_absolute() || same_path_spelling(root, ancestor) {
             return None;
         }
         Some((ancestor, relative_key(old.strip_prefix(ancestor).ok()?)?))
     })
 }
 
-fn same_root(a: &Path, b: &Path) -> bool {
-    native_suffix(a, b).is_some_and(|suffix| suffix.as_os_str().is_empty())
+enum Witness<'a> {
+    Checkout(&'a [FileIdentity]),
+    Authorized {
+        key: &'a str,
+        hash: &'a str,
+        deny: &'a PathMatcher,
+    },
 }
 
 #[derive(Default)]
@@ -50,50 +58,91 @@ impl MoveEvidence {
         root: &Path,
         protected: &[FileIdentity],
     ) -> Result<Self> {
+        Self::collect(conn, root, Witness::Checkout(protected))
+    }
+
+    pub(super) fn inspect_authorized(
+        conn: &Connection,
+        root: &Path,
+        key: &str,
+        hash: &str,
+        deny: &PathMatcher,
+    ) -> Result<Self> {
+        Self::collect(conn, root, Witness::Authorized { key, hash, deny })
+    }
+
+    fn collect(conn: &Connection, root: &Path, witness: Witness<'_>) -> Result<Self> {
         let root = root.canonicalize()?;
+        let former = db::former_document_roots(conn, &root)?;
         let mut evidence = Self::default();
         let mut candidates = Vec::new();
-        let mut local_protected = Vec::new();
+        let mut local_protected = None;
         let mut stmt =
             conn.prepare("SELECT id, path, content_hash FROM documents WHERE project_id = 1")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let path: String = row.get(1)?;
-            let path = Path::new(&path);
-            if !missing_source(path) {
+            let stored_path: String = row.get(1)?;
+            let path = Path::new(&stored_path);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
                 continue;
             }
             let stored_hash: String = row.get(2)?;
             let id: i64 = row.get(0)?;
+            let mut missing = None;
             for (old_root, key) in old_suffixes(&root, path) {
-                if protected.is_empty() && local_protected.is_empty() {
-                    local_protected = protected_project_files(&ProjectPaths::for_repo_root(&root))?;
-                }
-                let ids = if protected.is_empty() {
-                    &local_protected
-                } else {
-                    protected
-                };
-                let file = evidence
-                    .observed
-                    .entry(key.clone())
-                    .or_insert_with(|| document_file(&root, Path::new(&key), ids));
-                if let DocumentFile::Readable {
+                let known_root = former.iter().any(|root| same_path_spelling(old_root, root));
+                if let Witness::Authorized {
+                    key: target,
                     hash,
-                    ingest_key: true,
-                    ..
-                } = file
+                    deny,
+                } = witness
+                    && (key != target
+                        || (!known_root && hash != stored_hash)
+                        || deny.is_denied(&stored_path.replace('\\', "/")))
                 {
-                    if *hash == stored_hash {
-                        evidence.inferred_roots.insert(old_root.to_owned());
-                    }
-                    candidates.push((id, old_root.to_owned(), key));
+                    continue;
                 }
+                // Only stat a legacy source once it could claim the
+                // authorized target; do not read it or follow links.
+                if !*missing.get_or_insert_with(|| missing_source(path)) {
+                    break;
+                }
+                let matches_hash = match witness {
+                    Witness::Authorized { hash, .. } => hash == stored_hash,
+                    Witness::Checkout(protected) => {
+                        if protected.is_empty() && local_protected.is_none() {
+                            local_protected = Some(protected_project_files(
+                                &ProjectPaths::for_repo_root(&root),
+                            )?);
+                        }
+                        let ids = local_protected.as_deref().unwrap_or(protected);
+                        match evidence
+                            .observed
+                            .entry(key.clone())
+                            .or_insert_with(|| document_file(&root, Path::new(&key), ids))
+                        {
+                            DocumentFile::Readable {
+                                hash,
+                                ingest_key: true,
+                                ..
+                            } => *hash == stored_hash,
+                            _ => continue,
+                        }
+                    }
+                };
+                if known_root || matches_hash {
+                    evidence.inferred_roots.insert(old_root.to_owned());
+                }
+                candidates.push((id, old_root.to_owned(), key));
             }
         }
         for (id, old_root, key) in candidates {
-            // A suffix of any depth is just a mapping. Only a snapshot
-            // match corroborates the former root for other, edited rows.
+            // A suffix of any depth is just a mapping. A snapshot
+            // match or registered former root corroborates edited rows.
             if evidence.inferred_roots.contains(&old_root) {
                 evidence.claims.entry(key).or_default().insert(id);
             }
@@ -255,7 +304,7 @@ fn plan(
                 Err(err) if err.kind() == ErrorKind::NotFound => root.to_owned(),
                 Err(err) => return Err(err.into()),
             };
-            if same_root(&checkout, &root) {
+            if same_path_spelling(&checkout, &root) || identifies_directory(&root, &checkout) {
                 return Err(invalid(
                     "--previous-root must differ from the current checkout",
                 ));

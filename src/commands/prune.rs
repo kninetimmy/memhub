@@ -253,7 +253,7 @@ fn scan_readonly_paths(paths: &ProjectPaths, old: Option<(&str, i64)>) -> Result
     let tx = conn.transaction()?;
     let schema = db::ledger_schema(&tx)?;
     let has_dismissals = match schema.as_deref() {
-        Some(db::PRUNE_DISMISSALS_MIGRATION) => true,
+        Some(db::PRUNE_DISMISSALS_MIGRATION | db::DOCUMENT_FORMER_ROOT_MIGRATION) => true,
         // 0026 already has all candidate columns; an older database just
         // needs a maintained open before it can participate.
         Some(db::MEMORY_LIFECYCLE_MIGRATION) => false,

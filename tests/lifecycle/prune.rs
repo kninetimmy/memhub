@@ -393,7 +393,9 @@ fn scan_reads_0026_without_migrating_and_dismiss_uses_the_standard_migration_bac
     f.db()
         .execute_batch(
             "DROP TABLE prune_dismissals;
-         DELETE FROM schema_migrations WHERE version = '0027_prune_dismissals';
+         ALTER TABLE projects DROP COLUMN former_document_root;
+         DELETE FROM schema_migrations WHERE version IN
+             ('0027_prune_dismissals', '0028_document_former_root');
          UPDATE projects SET schema_version = '0026_memory_lifecycle';
          INSERT INTO facts(id,key,value) VALUES (10,'old','legacy value');",
         )
@@ -444,8 +446,9 @@ fn scan_and_review_stale_refuse_a_pre_0026_ledger_without_migrating() {
     f.db()
         .execute_batch(
             "DROP TABLE prune_dismissals;
+             ALTER TABLE projects DROP COLUMN former_document_root;
              DELETE FROM schema_migrations WHERE version IN
-                 ('0026_memory_lifecycle', '0027_prune_dismissals');
+                 ('0026_memory_lifecycle', '0027_prune_dismissals', '0028_document_former_root');
              UPDATE projects SET schema_version = '0025_arch_sections';",
         )
         .unwrap();

@@ -214,6 +214,74 @@ fn doc_relocation_cli_moves_twice_preserving_snapshots_until_normal_refresh() {
 }
 
 #[test]
+fn doc_relocation_registered_root_survives_refused_adds_and_maintenance() {
+    let mut f = Fixture::new();
+    let key = "only.md";
+    fs::write(f.repo.join(key), "# Original snapshot").unwrap();
+    let id = add(&f, key)["id"].as_i64().unwrap();
+    let legacy = old_key(&f, key, id);
+    let former = legacy.parent().unwrap();
+    let before = snapshot(&f);
+    let roots = |f: &Fixture| -> (String, Option<String>) {
+        f.db()
+            .query_row(
+                "SELECT root_path, former_document_root FROM projects WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let originally_registered = roots(&f);
+    move_checkout(&mut f, "moved");
+    fs::write(f.repo.join(key), "# Edited, no other snapshot witness").unwrap();
+
+    let keep_only = |f: &Fixture| {
+        let scan = f.scan();
+        let item = row_item(&scan, "out_of_date_document", id);
+        assert_eq!(item["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(item["actions"][0]["action"], "keep");
+        assert!(item["reason"].as_str().unwrap().contains("repair-paths"));
+    };
+    keep_only(&f);
+    assert_eq!(roots(&f), originally_registered, "read-only scan");
+    let initial = f.json(&["doc", "repair-paths", "--json"]);
+    assert_eq!(initial["previous_root"], former.to_str().unwrap());
+    assert_eq!(initial["changes"][0]["file_changed"], true);
+    for _ in 0..2 {
+        let refused = f.run(&["doc", "add", key]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("repair-paths"));
+        let (current, saved) = roots(&f);
+        assert_eq!(
+            fs::canonicalize(current).unwrap(),
+            f.repo.canonicalize().unwrap()
+        );
+        assert_eq!(saved.as_deref(), Some(originally_registered.0.as_str()));
+        f.ok(&["status", "--json"]);
+        assert!(
+            document_sources(&f)["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 possible relocations")
+        );
+        keep_only(&f);
+        assert_eq!(listed(&f, id)["path"], legacy.to_str().unwrap());
+        assert_eq!(snapshot(&f), before);
+    }
+    let applied = f.json(&[
+        "doc",
+        "repair-paths",
+        "--json",
+        "--confirm",
+        initial["confirmation"].as_str().unwrap(),
+    ]);
+    assert_eq!(applied["applied"], true);
+    assert_eq!(listed(&f, id)["path"], key);
+    assert_eq!(snapshot(&f), before);
+    assert_eq!(roots(&f).1, None, "hint no longer needed after repair");
+}
+
+#[test]
 fn doc_relocation_between_parent_and_child_allows_inferred_and_explicit_roots() {
     for into_child in [true, false] {
         let mut f = Fixture::new();
@@ -553,6 +621,60 @@ fn doc_relocation_lookup_never_substitutes_a_redirected_target() {
     assert_eq!(listed(&f, id_b), listed_b);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn doc_relocation_absolute_lookup_anchors_a_checkout_alias_without_following_internal_links() {
+    let f = Fixture::new();
+    let alias = f.temp.path().join("alias");
+    let local = f.repo.join("named");
+    let target = f.repo.join("target");
+    for dir in [&local, &target] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("guide.md"), "# Stored").unwrap();
+    }
+    let make_alias = |link: &Path, to: &Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            f.command("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(to)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    make_alias(&alias, &f.repo);
+    let named = add(&f, "named/guide.md")["id"].as_i64().unwrap();
+    let other = add(&f, "target/guide.md")["id"].as_i64().unwrap();
+    let other_key = old_key(&f, "target/guide.md", other);
+    f.db()
+        .execute(
+            "UPDATE projects SET root_path = ?1",
+            [alias.to_str().unwrap()],
+        )
+        .unwrap();
+    let aliased = alias.join("named/guide.md");
+    let path = aliased.to_str().unwrap();
+    assert_eq!(f.json(&["doc", "show", path, "--json"])["id"], named);
+    let former: Option<String> = f
+        .db()
+        .query_row("SELECT former_document_root FROM projects", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(former.is_none(), "an alias is not a former checkout");
+    fs::remove_file(local.join("guide.md")).unwrap();
+    fs::remove_dir(&local).unwrap();
+    make_alias(&local, &target);
+    assert_eq!(f.json(&["doc", "show", path, "--json"])["id"], named);
+    f.ok(&["doc", "rm", path]);
+    assert!(!f.run(&["doc", "rm", path]).status.success());
+    assert_eq!(listed(&f, other)["path"], other_key.to_str().unwrap());
+}
+
 #[test]
 fn doc_relocation_does_not_claim_an_unrelated_external_suffix() {
     for file in ["README.md", "docs/guide.md"] {
@@ -640,6 +762,62 @@ fn doc_relocation_unix_legacy_absolute_nonportable_path_can_refresh() {
     assert_eq!(shown["path"], legacy.to_str().unwrap());
     assert_eq!(shown["chunks"][0]["body"], "# Edited");
     assert!(items(&f.scan()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn doc_relocation_unix_non_utf8_parent_does_not_require_an_absolute_key() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut f = Fixture::new();
+    let parent = f.temp.path().join(OsStr::from_bytes(b"parent-\xff"));
+    match fs::create_dir(&parent) {
+        // The fixture volume on macOS may require UTF-8 names itself.
+        Err(err)
+            if cfg!(target_os = "macos")
+                && matches!(err.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) =>
+        {
+            eprintln!("fixture filesystem does not support non-UTF-8 filenames: {err}");
+            return;
+        }
+        result => result.unwrap(),
+    }
+    let repo = parent.join("checkout");
+    fs::rename(&f.repo, &repo).unwrap();
+    f.repo = repo;
+    fs::write(f.repo.join("guide.md"), "# Portable text").unwrap();
+    let added = add(&f, "guide.md");
+    assert_eq!(added["path"], "guide.md");
+    assert_eq!(
+        f.json(&["doc", "show", "guide.md", "--json"])["id"],
+        added["id"]
+    );
+    assert_eq!(add(&f, "guide.md")["status"], "unchanged");
+    assert_eq!(
+        document_sources(&f)["message"],
+        "1 checkout-relative, 0 absolute; 0 unavailable (0 possible relocations)"
+    );
+    assert!(items(&f.scan()).is_empty());
+    f.ok(&["doc", "rm", "guide.md"]);
+
+    let lossy_key = f.temp.path().join("name-\u{fffd}.md");
+    fs::write(&lossy_key, "# Different valid path").unwrap();
+    add(&f, lossy_key.to_str().unwrap());
+    let before = snapshot(&f);
+    for raw in [b"name-\xff.md", b"name-\xfe.md"] {
+        let external = f.temp.path().join(OsStr::from_bytes(raw));
+        fs::write(&external, "# Must not refresh lossy key").unwrap();
+        let out = f
+            .command(env!("CARGO_BIN_EXE_memhub"))
+            .args(["doc", "add", "--"])
+            .arg(&external)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("requires a UTF-8 path"));
+    }
+    assert_eq!(snapshot(&f), before);
 }
 
 #[cfg(unix)]

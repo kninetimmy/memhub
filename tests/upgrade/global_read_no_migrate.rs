@@ -354,7 +354,10 @@ fn make_ledger_older(f: &Fixture, head: &str) -> String {
 }
 
 fn remove_last_migration(conn: &Connection, head: &str) -> String {
-    if head == "0027_prune_dismissals" {
+    if head == "0028_document_former_root" {
+        conn.execute("ALTER TABLE projects DROP COLUMN former_document_root", [])
+            .expect("undo former document root column");
+    } else if head == "0027_prune_dismissals" {
         conn.execute("DROP TABLE prune_dismissals", [])
             .expect("undo prune dismissal table");
     } else if head == "0026_memory_lifecycle" {
