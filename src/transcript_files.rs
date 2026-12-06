@@ -15,12 +15,19 @@ pub(crate) fn detect_codex_sessions_dir() -> Option<PathBuf> {
 }
 
 /// Compute the current checkout's conventional folder even before Claude creates it.
-pub(crate) fn default_claude_transcripts_dir(repo_root: &Path) -> Option<PathBuf> {
+pub(crate) fn default_claude_transcripts_dir(start: &Path) -> Option<PathBuf> {
     let home = crate::db::home_dir().ok()?;
-    let abs = repo_root.canonicalize().ok()?;
+    let start = start.canonicalize().ok()?;
+    // A nested Git worktree may share ancestor memory without sharing Claude sessions.
+    let root = start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+        .or_else(|| crate::db::discover_paths(&start).ok().map(|p| p.repo_root))
+        .unwrap_or(start);
     Some(
         home.join(".claude/projects")
-            .join(encode_claude_project_dir(&abs)),
+            .join(encode_claude_project_dir(&root)),
     )
 }
 

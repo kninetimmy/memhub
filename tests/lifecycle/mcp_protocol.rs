@@ -739,7 +739,7 @@ impl Drop for LiveServer {
     }
 }
 
-fn git(repo: &Path, args: &[&str]) {
+pub(super) fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -865,6 +865,152 @@ impl BoundFixture {
 
 fn structured(reply: &Value) -> &Value {
     &reply["result"]["structuredContent"]
+}
+
+#[test]
+fn transcript_session_scraper_full_mcp_honors_bound_checkout_and_memory_storage() {
+    use super::transcript_discovery::session;
+    use std::fs;
+
+    let fixture = BoundFixture::new();
+    let home = fixture.launch.join(".test-home");
+    fs::create_dir(&home).unwrap();
+    let automatic = |checkout: &Path| {
+        let root = BoundFixture::canonical(checkout);
+        home.join(".claude/projects").join(
+            root.strip_prefix(r"\\?\")
+                .unwrap_or(&root)
+                .replace(['/', '\\', ':'], "-"),
+        )
+    };
+    let primary_dir = automatic(&fixture.primary);
+    let selected_dir = automatic(&fixture.worktree_a);
+    session(&primary_dir, "primary-only", 99);
+    let selected_body = session(&selected_dir, "selected-only", 7);
+    let config_path = fixture.primary.join(".memhub/config.toml");
+    let mut config = ProjectConfig::load(&config_path).unwrap();
+    config.wrap_up.transcript_retention_days = 0;
+    config.metrics.retention_days = 0;
+    config.metrics.enabled = cfg!(feature = "metrics");
+    config.save(&config_path).unwrap();
+    // Even a second initialized store cannot override the explicit memory binding.
+    init::run(&fixture.worktree_a).unwrap();
+    let mut server = LiveServer::bound(&fixture.launch, &fixture.primary, &fixture.worktree_a);
+    let denied = server.call(
+        2,
+        "archive_transcript",
+        json!({"agent":"claude", "session_id":"primary-only"}),
+    );
+    assert_eq!(structured(&denied)["archived"], false);
+    let missing = server.call(
+        3,
+        "archive_transcript",
+        json!({"agent":"claude", "session_id":"primary-only", "confirm":true}),
+    );
+    assert!(
+        missing.to_string().contains("no Claude transcript found"),
+        "{missing}"
+    );
+    let archived = server.call(
+        4,
+        "archive_transcript",
+        json!({"agent":"claude", "session_id":"selected-only", "confirm":true}),
+    );
+    assert_eq!(structured(&archived)["archived"], true, "{archived}");
+    let archive = Path::new(structured(&archived)["archive_path"].as_str().unwrap());
+    assert!(
+        archive.starts_with(
+            fixture
+                .primary
+                .canonicalize()
+                .unwrap()
+                .join(".memhub/transcripts")
+        )
+    );
+    assert_eq!(
+        zstd::decode_all(fs::File::open(archive).unwrap()).unwrap(),
+        selected_body
+    );
+    let db = rusqlite::Connection::open(fixture.primary.join(".memhub/project.sqlite")).unwrap();
+    let source: String = db
+        .query_row(
+            "SELECT source_path FROM session_transcripts WHERE session_id = 'selected-only'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(Path::new(&source), selected_dir.join("selected-only.jsonl"));
+    #[cfg(feature = "metrics")]
+    {
+        let metrics = server.call(5, "metrics", json!({}));
+        assert_eq!(
+            structured(&metrics)["transcripts_dir"].as_str(),
+            selected_dir.to_str()
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM session_metrics", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT session_id, input_tokens FROM session_metrics",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            ("selected-only".to_string(), 7)
+        );
+    }
+    drop(server);
+    let custom = fixture._temp.path().join("custom-transcripts");
+    session(&custom, "custom-only", 5);
+    config.metrics.claude_transcripts_dir = custom.to_str().unwrap().to_string();
+    config.save(&config_path).unwrap();
+    let mut server = LiveServer::bound(&fixture.launch, &fixture.primary, &fixture.worktree_a);
+    let archived = server.call(
+        2,
+        "archive_transcript",
+        json!({"agent":"claude", "session_id":"custom-only", "confirm":true}),
+    );
+    assert_eq!(structured(&archived)["archived"], true, "{archived}");
+    #[cfg(feature = "metrics")]
+    {
+        let metrics = server.call(3, "metrics", json!({}));
+        assert_eq!(
+            structured(&metrics)["transcripts_dir"].as_str(),
+            custom.to_str()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT input_tokens FROM session_metrics WHERE session_id = 'custom-only'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            5
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM session_metrics WHERE session_id = 'primary-only'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+    assert!(!fixture.worktree_a.join(".memhub/transcripts").exists());
+    let other_db =
+        rusqlite::Connection::open(fixture.worktree_a.join(".memhub/project.sqlite")).unwrap();
+    assert_eq!(
+        other_db
+            .query_row("SELECT COUNT(*) FROM session_transcripts", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

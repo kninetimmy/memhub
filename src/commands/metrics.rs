@@ -8,7 +8,7 @@
 //! machine-local `config.toml` via `ProjectConfig::save` so each
 //! invocation inherits the updated state.
 //!
-//! `db::open_project` already runs `scrape_if_enabled` and
+//! `db::open_project` already runs the session scraper and
 //! `maintenance::run_if_enabled` opportunistically on every `memhub`
 //! invocation (task #30), so by the time any `metrics` handler runs the
 //! DB is current. The explicit maintenance calls here (`rescan`,
@@ -52,7 +52,14 @@ pub struct MetricsToolData {
 /// when `enabled = false` with only the flag set; no DB aggregation runs
 /// so no stale rows from a prior-enabled stretch can leak through.
 pub fn query_tool_data(start: &Path) -> Result<MetricsToolData> {
-    let ctx = db::open_project(start)?;
+    query_tool_data_with_claude_root(start, start)
+}
+
+pub(crate) fn query_tool_data_with_claude_root(
+    start: &Path,
+    claude_root: &Path,
+) -> Result<MetricsToolData> {
+    let ctx = db::open_project_with_claude_root(start, claude_root)?;
     let cfg = &ctx.config.metrics;
 
     if !cfg.enabled {
@@ -69,9 +76,8 @@ pub fn query_tool_data(start: &Path) -> Result<MetricsToolData> {
         });
     }
 
-    let transcripts_dir =
-        resolve_claude_transcripts_dir(&cfg.claude_transcripts_dir, &ctx.paths.repo_root)
-            .map(|dir| dir.to_string_lossy().into_owned());
+    let transcripts_dir = resolve_claude_transcripts_dir(&cfg.claude_transcripts_dir, claude_root)
+        .map(|dir| dir.to_string_lossy().into_owned());
 
     // MAX(ended_at) across all scraped sessions — most recent scrape advance.
     let last_scrape_ts: Option<String> = ctx
@@ -383,7 +389,7 @@ pub fn status(start: &Path) -> Result<MetricsStatus> {
     Ok(MetricsStatus {
         resolved_claude_transcripts_dir: resolve_claude_transcripts_dir(
             &cfg.claude_transcripts_dir,
-            &ctx.paths.repo_root,
+            start,
         )
         .map(|dir| dir.to_string_lossy().into_owned()),
         config: cfg,
@@ -408,8 +414,9 @@ pub fn enable(start: &Path) -> Result<EnableResult> {
         .metrics
         .claude_transcripts_dir
         .is_empty()
-        .then(|| default_claude_transcripts_dir(&ctx.paths.repo_root))
+        .then(|| default_claude_transcripts_dir(start))
         .flatten()
+        .filter(|dir| dir.is_dir())
         .map(|dir| dir.to_string_lossy().into_owned());
 
     if new_config.metrics.codex_transcripts_dir.is_empty()
@@ -541,7 +548,7 @@ pub fn rescan(start: &Path) -> Result<RescanResult> {
     // open_project already scraped this pass; a second call is a no-op
     // (offsets consumed) but documents intent and picks up any new files
     // that appeared between open and here.
-    session_scraper::scrape_if_enabled(&ctx.conn, cfg, &ctx.paths.repo_root);
+    session_scraper::scrape_with_claude_root(&ctx.conn, cfg, &ctx.paths.repo_root, start);
 
     let recalls_attributed = maintenance::reconcile(&ctx.conn)?;
     let (recalls_pruned, sessions_pruned) = maintenance::prune_old(&ctx.conn, cfg.retention_days)?;

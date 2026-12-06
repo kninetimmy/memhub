@@ -151,11 +151,7 @@ fn run_with_home(start: &Path, strict: bool, home: Option<PathBuf>) -> Result<Do
     // Retrieval / Metrics (X4).
     checks.push(check_retrieval_mode(&ctx.config));
     checks.push(check_embeddings_freshness(start, &ctx.config));
-    checks.push(check_metrics_health(
-        &ctx.conn,
-        &ctx.config,
-        &ctx.paths.repo_root,
-    ));
+    checks.push(check_metrics_health(&ctx.conn, &ctx.config, start));
 
     // Integrations (P1 report-only, P4).
     checks.push(check_mcp_claude(&ctx.paths.repo_root, home.as_deref()));

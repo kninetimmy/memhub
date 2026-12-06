@@ -149,11 +149,29 @@ pub fn archive(
     session_id: &str,
     approved: bool,
 ) -> Result<ArchiveReport> {
-    archive_with_opencode_exporter(start, agent, session_id, approved, export_opencode_session)
+    archive_with_claude_root(start, start, agent, session_id, approved)
+}
+
+pub(crate) fn archive_with_claude_root(
+    start: &Path,
+    claude_root: &Path,
+    agent: Agent,
+    session_id: &str,
+    approved: bool,
+) -> Result<ArchiveReport> {
+    archive_with_opencode_exporter(
+        start,
+        claude_root,
+        agent,
+        session_id,
+        approved,
+        export_opencode_session,
+    )
 }
 
 fn archive_with_opencode_exporter<F>(
     start: &Path,
+    claude_root: &Path,
     agent: Agent,
     session_id: &str,
     approved: bool,
@@ -190,7 +208,7 @@ where
         // response, or mismatched session id therefore cannot leave an
         // archive or pointer row behind.
         let exported = export_opencode(&session_id)?;
-        let ctx = db::open_project(start)?;
+        let ctx = db::open_project_with_claude_root(start, claude_root)?;
         return archive_bytes_into(
             &ctx.conn,
             &ctx.paths.memhub_dir,
@@ -202,9 +220,9 @@ where
         );
     }
 
-    let ctx = db::open_project(start)?;
+    let ctx = db::open_project_with_claude_root(start, claude_root)?;
     let retention_days = ctx.config.wrap_up.transcript_retention_days;
-    let dir = resolve_transcript_dir(&ctx.config, &ctx.paths.repo_root, agent)?;
+    let dir = resolve_transcript_dir(&ctx.config, claude_root, agent)?;
     let source = resolve_source(agent, &dir, &session_id)?;
 
     // Belt-and-suspenders for every filesystem-backed agent (Claude and
@@ -1026,6 +1044,7 @@ mod tests {
 
         let error = archive_with_opencode_exporter(
             temp.path(),
+            temp.path(),
             Agent::OpenCode,
             "ses_current",
             true,
@@ -1114,6 +1133,7 @@ mod tests {
 
         let error = archive_with_opencode_exporter(
             temp.path(),
+            temp.path(),
             Agent::OpenCode,
             "ses_safe&whoami",
             true,
@@ -1148,6 +1168,7 @@ mod tests {
         let body = opencode_export("ses_current", MARKER);
 
         let report = archive_with_opencode_exporter(
+            temp.path(),
             temp.path(),
             Agent::OpenCode,
             "ses_current",

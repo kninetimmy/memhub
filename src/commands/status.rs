@@ -91,7 +91,7 @@ pub fn checks(start: &Path) -> Result<Vec<doctor::Check>> {
         doctor::check_render_freshness(&ctx.conn, &ctx.paths.repo_root, &ctx.config),
         doctor::check_retrieval_mode(&ctx.config),
         doctor::check_embeddings_freshness(start, &ctx.config),
-        doctor::check_metrics_health(&ctx.conn, &ctx.config, &ctx.paths.repo_root),
+        doctor::check_metrics_health(&ctx.conn, &ctx.config, start),
         doctor::check_sync_freshness(start, &ctx.config),
     ])
 }
