@@ -1048,7 +1048,7 @@ pub enum DocCommand {
     },
     /// Preview repair of missing legacy document paths after a checkout move (repo only).
     RepairPaths {
-        /// The previous absolute checkout root. Omit to look for a single root with matching snapshots.
+        /// The previous absolute checkout root. Omit to use registered root or matching snapshot evidence.
         #[arg(long)]
         previous_root: Option<PathBuf>,
         /// Apply only the paths in a reviewed preview, using its confirmation token.

@@ -1158,7 +1158,9 @@ pub fn run(cli: Cli) -> Result<()> {
                                 println!("  {root:?}");
                             }
                         } else {
-                            println!("No previous root inferred from unchanged snapshots.");
+                            println!(
+                                "No previous root inferred from project metadata or unchanged snapshots."
+                            );
                         }
                         println!("If you know the previous root, preview with --previous-root.");
                     }
