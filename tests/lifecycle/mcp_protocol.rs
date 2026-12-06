@@ -1022,7 +1022,7 @@ fn mcp_doc_add_does_not_claim_a_reachable_external_or_a_denied_old_key() {
         .unwrap()
         .join("secrets")
         .join("other.md");
-    fs::write(&denied_old, "# Exact same text").unwrap();
+    // A missing, matching key would block the add if its deny scope were ignored.
     conn.execute(
         "INSERT INTO documents(path,title,content_hash,byte_len)
          SELECT ?1,title,content_hash,byte_len FROM documents WHERE id = ?2",
@@ -1041,13 +1041,37 @@ fn mcp_doc_add_does_not_claim_a_reachable_external_or_a_denied_old_key() {
     assert_eq!(structured(&reply)["status"], "unchanged", "{reply}");
     assert_eq!(structured(&reply)["id"], old.doc_id);
 
+    // A missing source under the same allowlist still guards the legacy row.
+    let text = "# Exact same text";
+    let gone = vendor.canonicalize().unwrap().join("gone.md");
+    fs::write(&gone, text).unwrap();
+    let moved = doc::add(&repo, &gone, None, "test").unwrap();
+    fs::remove_file(&gone).unwrap();
+    let local = repo.join("gone.md");
+    fs::write(&local, text).unwrap();
+    let reply = server.call(5, "doc_add", json!({"file": local}));
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("repair-paths")),
+        "{reply}"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT path FROM documents WHERE id = ?1",
+            [moved.doc_id],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        gone.to_str().unwrap()
+    );
+
     // Both states of an unapproved historical source must give the same
     // answer. The authorized input matches its stored snapshot and suffix.
     let outside = temp.path().canonicalize().unwrap().join("outside");
     fs::create_dir(&outside).unwrap();
     let historical = outside.join("relocated.md");
     let local = repo.join("relocated.md");
-    let text = "# Exact same text";
     fs::write(&local, text).unwrap();
     conn.execute(
         "INSERT INTO documents(path,title,content_hash,byte_len)
@@ -1055,7 +1079,7 @@ fn mcp_doc_add_does_not_claim_a_reachable_external_or_a_denied_old_key() {
         rusqlite::params![historical.to_str(), old.doc_id],
     )
     .unwrap();
-    for (id, reachable) in [(5, false), (6, true)] {
+    for (id, reachable) in [(6, false), (7, true)] {
         if reachable {
             fs::write(&historical, text).unwrap();
         }
@@ -1070,7 +1094,7 @@ fn mcp_doc_add_does_not_claim_a_reachable_external_or_a_denied_old_key() {
     let count: i64 = conn
         .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(count, 5, "both refusals left the rows alone");
+    assert_eq!(count, 6, "all refusals left the rows alone");
 }
 
 #[cfg(unix)]

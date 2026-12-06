@@ -47,6 +47,34 @@ fn checkout_aliases(current: &Path, canonical: &Path) -> Vec<(PathBuf, PathBuf)>
     aliases
 }
 
+/// A missing explicit root can still have a prefix we know through the
+/// current checkout. Match the suffix lexically, as for a stored root.
+pub(crate) fn normalize_checkout_alias(
+    path: &Path,
+    current: &Path,
+    canonical: &Path,
+) -> Option<PathBuf> {
+    rebase_alias(path, &checkout_aliases(current, canonical))
+}
+
+fn rebase_alias(path: &Path, aliases: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    aliases.iter().find_map(|(alias, physical)| {
+        let mut rebased = physical.clone();
+        for part in native_suffix(path, alias)?.components() {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            // A component of verbatim Windows input must not reparse
+            // as a rooted path, stream, or multiple components.
+            if name.to_str()?.contains(['\\', '/', ':']) {
+                return None;
+            }
+            rebased.push(name);
+        }
+        Some(rebased)
+    })
+}
+
 fn former_root(stored: &str, canonical: &Path, aliases: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
     let path = Path::new(stored);
     // Older opens stored lossy project paths. Do not use one as identity
@@ -57,24 +85,7 @@ fn former_root(stored: &str, canonical: &Path, aliases: &[(PathBuf, PathBuf)]) -
     {
         return None;
     }
-    let path = aliases
-        .iter()
-        .find_map(|(alias, physical)| {
-            let mut rebased = physical.clone();
-            for part in native_suffix(path, alias)?.components() {
-                let Component::Normal(name) = part else {
-                    return None;
-                };
-                // A component of verbatim Windows input must not reparse
-                // as a rooted path, stream, or multiple components.
-                if name.to_str()?.contains(['\\', '/', ':']) {
-                    return None;
-                }
-                rebased.push(name);
-            }
-            Some(rebased)
-        })
-        .unwrap_or_else(|| path.to_owned());
+    let path = rebase_alias(path, aliases).unwrap_or_else(|| path.to_owned());
     (!same_path_spelling(&path, canonical)).then_some(path)
 }
 

@@ -19,7 +19,7 @@ use crate::retrieval::util::sha256_hex;
 use crate::{MemhubError, Result};
 
 use super::path::{
-    DocumentFile, document_file, missing_source, missing_source_below, protected_project_files,
+    DocumentFile, direct_source_below, document_file, missing_source, protected_project_files,
     relative_key,
 };
 
@@ -147,13 +147,13 @@ impl MoveEvidence {
                             let Some(relative) = relative_key(suffix) else {
                                 continue;
                             };
-                            if deny.is_denied(&relative) || !missing_source_below(dir, &relative) {
+                            if deny.is_denied(&relative) || direct_source_below(dir, &relative) {
                                 continue;
                             }
                         }
-                        // Outside authorized roots the old source may be
-                        // reachable or missing. Use stored evidence and the
-                        // requested bytes; only explicit repair may resolve it.
+                        // If the old source can't be verified directly or is
+                        // outside approved roots, use only stored evidence and
+                        // the requested bytes. Do not assume it went missing.
                         hash == stored_hash
                     }
                     Witness::Checkout(protected) => {
@@ -342,9 +342,9 @@ fn plan(
     database_binding: &str,
 ) -> Result<RepairReport> {
     let explicit_root = explicit_root
-        .map(|root| {
-            if !root.is_absolute()
-                || root
+        .map(|supplied| {
+            if !supplied.is_absolute()
+                || supplied
                     .components()
                     .any(|c| c == std::path::Component::ParentDir)
             {
@@ -352,18 +352,23 @@ fn plan(
                     "--previous-root must be an absolute directory path without `..`",
                 ));
             }
-            let root = match root.canonicalize() {
+            let previous = match supplied.canonicalize() {
                 Ok(path) if path.is_dir() => path,
                 Ok(_) => return Err(invalid("--previous-root is not a directory")),
-                Err(err) if err.kind() == ErrorKind::NotFound => root.to_owned(),
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    db::normalize_checkout_alias(supplied, root, &checkout)
+                        .unwrap_or_else(|| supplied.to_owned())
+                }
                 Err(err) => return Err(err.into()),
             };
-            if same_path_spelling(&checkout, &root) || identifies_directory(&root, &checkout) {
+            if same_path_spelling(&checkout, &previous)
+                || identifies_directory(&previous, &checkout)
+            {
                 return Err(invalid(
                     "--previous-root must differ from the current checkout",
                 ));
             }
-            Ok(root)
+            Ok(previous)
         })
         .transpose()?;
     let rows: Vec<Row> = conn.prepare(

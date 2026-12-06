@@ -1329,13 +1329,18 @@ stat a matching historical path outside the allowed roots and test the
 deny list against its whole absolute path. Now it checks the deny list
 relative to the current checkout or matching configured allowlist root,
 and honors denials relative to a known former root without granting
-access to that root. A matching, non-denied historical key beneath the
-current or an allowlisted canonical root gets non-following metadata
-checks below that root only. The configured roots themselves may be
-canonicalized. A reachable allowlisted external source is not a move
-witness. Outside the authorized roots no historical file or directory
-is probed for relocation; stored evidence and the authorized input may
-still require the user to review a possible move before adding.
+access to that root. Previously, the check inspected successive paths
+beneath an authorized root without holding directory handles. Now an
+MCP relocation check for a matching, non-denied key uses only
+handle-relative metadata, through the approved canonical root and each
+descendant directory without following redirects. The current checkout
+and configured allowlist roots may still be canonicalized. A directly
+reachable allowlisted external file still rules out a move for its row. Outside the
+authorized roots no historical file or directory is probed. When a
+direct file can't be verified, the stored evidence and authorized input
+may still require a user to review a possible move before adding. This
+applies to every MCP `doc_add` relocation check, not to CLI source
+inspection or the ordinary MCP input-file check.
 
 Before portable keys, lossy absolute paths could silently replace native
 bytes. The first portable implementation instead required a fully UTF-8
@@ -1357,8 +1362,13 @@ an edited source. Inference still needs a single candidate root, and
 applying the mapping still needs explicit confirmation. Use an absolute
 `--previous-root "<path>"` if you know the old root or inference cannot
 select one. The old root may be a parent
-or child of the current checkout, but not the checkout itself. Legacy keys
-and the supplied root must use this platform's native absolute path syntax.
+or child of the current checkout, but not the checkout itself. Before, a
+now-missing `--previous-root` kept its literal spelling even if inference
+recognized its alias. Now the explicit root uses the same normalization
+as inference for a prefix verified from the current checkout. An unrelated
+alias whose identity cannot be verified still needs its physical spelling.
+Legacy keys and the supplied root must use this platform's native absolute
+path syntax.
 The preview shows the old path and proposed checkout-relative key, and marks
 edited files.
 Repeat the same command with `--confirm <token>` to apply the reviewed
@@ -1416,9 +1426,9 @@ and confirmation, the old file must be verifiably missing; the CLI can
 stat the old path but does not follow redirects for this check. Its
 parent directories need not be missing. CLI drift reads still use
 the directly recorded source, including an absolute external source.
-MCP cannot determine missingness outside its authorized roots, so a
-matching snapshot or known former root can cause a refusal even if an
-external source there still exists. Neither a matching basename nor a
+MCP uses stored evidence when it cannot verify a direct file under its
+authorized roots, so a matching snapshot or known former root can cause
+a refusal even if the old source still exists. Neither a matching basename nor a
 matching directory suffix on its own establishes that a file moved.
 Credible evidence withholds the archive offer or blocks duplicate
 ingestion, but neither command relinks

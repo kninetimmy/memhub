@@ -12,6 +12,9 @@ use crate::fs_identity::{
 };
 use crate::retrieval::util::sha256_hex;
 
+mod historical;
+pub(super) use historical::direct_source_below;
+
 pub(in crate::commands) fn protected_project_files(
     paths: &ProjectPaths,
 ) -> std::io::Result<Vec<FileIdentity>> {
@@ -143,21 +146,6 @@ pub(super) fn missing_source(path: &Path) -> bool {
     let parents: Vec<_> = path.ancestors().filter(|p| p.has_root()).collect();
     for part in parents.into_iter().rev() {
         match fs::symlink_metadata(part) {
-            Ok(meta) if !is_link_or_reparse_point(&meta) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => return true,
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// The root is already authorized and canonical. Check only entries
-/// beneath it, without using a stored path to walk through a redirect.
-pub(super) fn missing_source_below(root: &Path, key: &str) -> bool {
-    let mut path = root.to_owned();
-    for part in key.split('/') {
-        path.push(part);
-        match fs::symlink_metadata(&path) {
             Ok(meta) if !is_link_or_reparse_point(&meta) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => return true,
             _ => return false,

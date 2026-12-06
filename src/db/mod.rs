@@ -1,6 +1,6 @@
 mod document_roots;
 mod migrations;
-pub(crate) use document_roots::former_document_roots;
+pub(crate) use document_roots::{former_document_roots, normalize_checkout_alias};
 pub(crate) use migrations::{
     DOCUMENT_FORMER_ROOT_MIGRATION, MEMORY_LIFECYCLE_MIGRATION, PRUNE_DISMISSALS_MIGRATION,
     ledger_schema,

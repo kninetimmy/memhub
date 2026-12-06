@@ -263,6 +263,7 @@ fn check_registered_root_survives(mut f: Fixture, aliased: bool) {
             .unwrap();
     }
     let originally_registered = roots(&f);
+    let supplied = f.repo.clone();
     let moved = f.repo.with_file_name("moved");
     fs::rename(&f.repo, &moved).unwrap();
     f.repo = moved;
@@ -306,13 +307,40 @@ fn check_registered_root_survives(mut f: Fixture, aliased: bool) {
         assert_eq!(listed(&f, id)["path"], legacy.to_str().unwrap());
         assert_eq!(snapshot(&f), before);
     }
-    let applied = f.json(&[
-        "doc",
-        "repair-paths",
-        "--json",
-        "--confirm",
-        initial["confirmation"].as_str().unwrap(),
-    ]);
+    let mut confirm = vec!["doc", "repair-paths", "--json"];
+    let preview = if aliased {
+        assert!(!supplied.exists());
+        let supplied = supplied.to_str().unwrap();
+        let physical = f.json(&[
+            "doc",
+            "repair-paths",
+            "--json",
+            "--previous-root",
+            former.to_str().unwrap(),
+        ]);
+        confirm.extend(["--previous-root", supplied]);
+        let explicit = f.json(&confirm);
+        assert_eq!(explicit["changes"], initial["changes"]);
+        assert_eq!(explicit["changes"], physical["changes"]);
+        assert_eq!(explicit["changes"][0]["id"], id);
+        assert_eq!(explicit["previous_root"], initial["previous_root"]);
+        assert_eq!(explicit["confirmation"], physical["confirmation"]);
+        assert!(explicit["confirmation"].is_string());
+        let bad = f.run(&[
+            "doc",
+            "repair-paths",
+            "--previous-root",
+            f.repo.to_str().unwrap(),
+        ]);
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("differ from the current checkout"));
+        assert_eq!(snapshot(&f), before);
+        explicit
+    } else {
+        initial
+    };
+    confirm.extend(["--confirm", preview["confirmation"].as_str().unwrap()]);
+    let applied = f.json(&confirm);
     assert_eq!(applied["applied"], true);
     assert_eq!(listed(&f, id)["path"], key);
     assert_eq!(snapshot(&f), before);
