@@ -59,6 +59,8 @@ use crate::db::{self, log_write};
 use crate::transcript_files;
 use crate::{MemhubError, Result};
 
+pub mod discovery;
+
 /// Directory under `.memhub/` that holds compressed transcript archives.
 const ARCHIVE_DIRNAME: &str = "transcripts";
 /// `writes_log` actor for archive + prune events.
@@ -416,23 +418,27 @@ fn assert_source_contained(dir: &Path, source: &Path) -> Result<()> {
 }
 
 /// Resolve the transcript directory for `agent`: the configured `[metrics]
-/// *_transcripts_dir` when set, else the same auto-detection
-/// `memhub metrics enable` performs. Errors (rather than silently doing
-/// nothing) when neither yields a directory.
+/// *_transcripts_dir` when set, else use-time automatic discovery.
+/// Claude's default is computable before the folder exists.
 fn resolve_transcript_dir(
     config: &ProjectConfig,
     repo_root: &Path,
     agent: Agent,
 ) -> Result<PathBuf> {
-    let (configured, detected, config_key) = match agent {
+    let (resolved, config_key) = match agent {
         Agent::Claude => (
-            config.metrics.claude_transcripts_dir.clone(),
-            transcript_files::detect_claude_transcripts_dir(repo_root),
+            transcript_files::resolve_claude_transcripts_dir(
+                &config.metrics.claude_transcripts_dir,
+                repo_root,
+            ),
             "claude",
         ),
         Agent::Codex => (
-            config.metrics.codex_transcripts_dir.clone(),
-            transcript_files::detect_codex_sessions_dir(),
+            if config.metrics.codex_transcripts_dir.is_empty() {
+                transcript_files::detect_codex_sessions_dir()
+            } else {
+                Some(PathBuf::from(&config.metrics.codex_transcripts_dir))
+            },
             "codex",
         ),
         Agent::OpenCode => {
@@ -443,10 +449,7 @@ fn resolve_transcript_dir(
         }
     };
 
-    if !configured.is_empty() {
-        return Ok(PathBuf::from(configured));
-    }
-    detected.ok_or_else(|| {
+    resolved.ok_or_else(|| {
         MemhubError::InvalidInput(format!(
             "cannot resolve the {} transcript directory: it is not set in \
              [metrics] {}_transcripts_dir and auto-detection found nothing. \

@@ -377,6 +377,15 @@ impl TranscriptAgentArg {
 
 #[derive(Debug, Subcommand)]
 pub enum TranscriptCommand {
+    /// Show configured/current Claude folders and offer a confirmed return
+    /// from an old conventional folder to automatic discovery. No sessions move.
+    Discover {
+        /// Confirm the return to automatic discovery without prompting.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Copy/export the complete session to a compressed archive under
     /// `.memhub/`.
     Archive {
@@ -535,8 +544,8 @@ pub enum MetricsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Enable the token-accounting subsystem and auto-detect the Claude
-    /// transcripts dir if not already set.
+    /// Enable token accounting. An empty Claude folder setting uses
+    /// automatic discovery from the current checkout on each invocation.
     Enable {
         #[arg(long)]
         json: bool,

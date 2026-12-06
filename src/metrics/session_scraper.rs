@@ -80,11 +80,12 @@ pub fn scrape_if_enabled(conn: &Connection, cfg: &MetricsConfig, repo_root: &Pat
         return;
     }
 
-    if !cfg.claude_transcripts_dir.is_empty() {
-        let dir = Path::new(&cfg.claude_transcripts_dir);
-        if let Err(err) = scrape_claude_dir(conn, dir) {
-            log::warn!("session_metrics scrape of {} failed: {err}", dir.display());
-        }
+    if let Some(dir) = crate::transcript_files::resolve_claude_transcripts_dir(
+        &cfg.claude_transcripts_dir,
+        repo_root,
+    ) && let Err(err) = scrape_claude_dir(conn, &dir)
+    {
+        log::warn!("session_metrics scrape of {} failed: {err}", dir.display());
     }
 
     if !cfg.codex_transcripts_dir.is_empty() {

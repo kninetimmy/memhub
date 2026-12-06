@@ -24,7 +24,9 @@ use crate::db;
 use crate::metrics::formatter::{self, PeriodTotals, SessionSummary};
 use crate::metrics::maintenance;
 use crate::metrics::session_scraper;
-use crate::transcript_files::{detect_claude_transcripts_dir, detect_codex_sessions_dir};
+use crate::transcript_files::{
+    default_claude_transcripts_dir, detect_codex_sessions_dir, resolve_claude_transcripts_dir,
+};
 use crate::{MemhubError, Result};
 
 const METRICS_ACTOR: &str = "cli:user";
@@ -67,11 +69,9 @@ pub fn query_tool_data(start: &Path) -> Result<MetricsToolData> {
         });
     }
 
-    let transcripts_dir = if cfg.claude_transcripts_dir.is_empty() {
-        None
-    } else {
-        Some(cfg.claude_transcripts_dir.clone())
-    };
+    let transcripts_dir =
+        resolve_claude_transcripts_dir(&cfg.claude_transcripts_dir, &ctx.paths.repo_root)
+            .map(|dir| dir.to_string_lossy().into_owned());
 
     // MAX(ended_at) across all scraped sessions — most recent scrape advance.
     let last_scrape_ts: Option<String> = ctx
@@ -290,6 +290,7 @@ fn query_last_sessions(conn: &rusqlite::Connection, limit: i64) -> Result<Vec<Se
 #[derive(Debug)]
 pub struct MetricsStatus {
     pub config: MetricsConfig,
+    pub resolved_claude_transcripts_dir: Option<String>,
     pub recall_rows: i64,
     pub session_rows: i64,
     pub attributed_rows: i64,
@@ -380,6 +381,11 @@ pub fn status(start: &Path) -> Result<MetricsStatus> {
         maintenance::prune_old(&ctx.conn, cfg.retention_days).unwrap_or((0, 0));
 
     Ok(MetricsStatus {
+        resolved_claude_transcripts_dir: resolve_claude_transcripts_dir(
+            &cfg.claude_transcripts_dir,
+            &ctx.paths.repo_root,
+        )
+        .map(|dir| dir.to_string_lossy().into_owned()),
         config: cfg,
         recall_rows,
         session_rows,
@@ -398,15 +404,13 @@ pub fn enable(start: &Path) -> Result<EnableResult> {
     let already_enabled = ctx.config.metrics.enabled;
 
     let mut new_config = ctx.config.clone();
-    let mut auto_detected_dir: Option<String> = None;
-
-    if new_config.metrics.claude_transcripts_dir.is_empty()
-        && let Some(dir) = detect_claude_transcripts_dir(&ctx.paths.repo_root)
-    {
-        let dir_str = dir.to_string_lossy().to_string();
-        new_config.metrics.claude_transcripts_dir = dir_str.clone();
-        auto_detected_dir = Some(dir_str);
-    }
+    let auto_detected_dir = new_config
+        .metrics
+        .claude_transcripts_dir
+        .is_empty()
+        .then(|| default_claude_transcripts_dir(&ctx.paths.repo_root))
+        .flatten()
+        .map(|dir| dir.to_string_lossy().into_owned());
 
     if new_config.metrics.codex_transcripts_dir.is_empty()
         && let Some(dir) = detect_codex_sessions_dir()

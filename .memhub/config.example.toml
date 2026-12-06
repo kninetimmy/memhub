@@ -228,9 +228,12 @@ test_path_penalty = 0.90
 # local arithmetic, cannot break across Claude Code updates).
 # session_accounting is component B (transcript JSONL scraping) and
 # is kept behind its own kill switch in case the transcript shape
-# shifts. claude_transcripts_dir is auto-resolved on first enable and
-# written back to .memhub/config.toml so it is visible and
-# overridable; codex_transcripts_dir is a stub until that format is
+# shifts. Before issue #493, claude_transcripts_dir was auto-resolved on
+# first enable and written back to .memhub/config.toml. Now an empty
+# setting uses the current checkout on every lookup; a nonempty override
+# wins even when missing. `memhub transcript discover` previews a confirmed
+# return from an old conventional folder to automatic discovery.
+# codex_transcripts_dir is a stub until that format is
 # confirmed. Tokenizer estimate (tiktoken cl100k) is acknowledged as
 # +/-10% off Anthropic's real tokenizer; symmetric across both sides
 # of the comparison so the ratio stays sound. Retention: closed
