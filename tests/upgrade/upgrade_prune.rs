@@ -460,6 +460,7 @@ fn upgrade_prune_unavailable_legacy_and_nested_roots_do_not_migrate_or_scan_ance
     let conn = db(&repo);
     conn.execute_batch(
         "DROP TABLE prune_dismissals;
+         ALTER TABLE projects DROP COLUMN former_document_root;
          ALTER TABLE facts DROP COLUMN retired_at;
          ALTER TABLE facts DROP COLUMN retired_reason;
          ALTER TABLE documents DROP COLUMN archived_at;

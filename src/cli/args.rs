@@ -1046,6 +1046,19 @@ pub enum DocCommand {
         #[arg(long)]
         actor: Option<String>,
     },
+    /// Preview repair of missing legacy document paths after a checkout move (repo only).
+    RepairPaths {
+        /// The previous absolute checkout root. Omit to use registered root or matching snapshot evidence.
+        #[arg(long)]
+        previous_root: Option<PathBuf>,
+        /// Apply only the paths in a reviewed preview, using its confirmation token.
+        #[arg(long, value_name = "TOKEN")]
+        confirm: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        actor: Option<String>,
+    },
     /// List ingested documents.
     Ls {
         /// List documents in the machine-global store instead of this

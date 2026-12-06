@@ -1127,6 +1127,74 @@ pub fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
+            DocCommand::RepairPaths {
+                previous_root,
+                confirm,
+                json: as_json,
+                actor,
+            } => {
+                let actor = resolve_actor(actor.as_deref())?;
+                let report = commands::doc::repair_paths(
+                    &cwd,
+                    previous_root.as_deref(),
+                    confirm.as_deref(),
+                    &actor,
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string(&report)?);
+                } else {
+                    println!("Checkout: {:?}", report.checkout);
+                    if let Some(root) = &report.previous_root {
+                        let kind = if previous_root.is_some() {
+                            "supplied"
+                        } else {
+                            "inferred"
+                        };
+                        println!("Previous root ({kind}): {root:?}");
+                    } else {
+                        if report.inferred_roots.len() > 1 {
+                            println!("More than one previous root matches; none was selected:");
+                            for root in &report.inferred_roots {
+                                println!("  {root:?}");
+                            }
+                        } else {
+                            println!(
+                                "No previous root inferred from project metadata or unchanged snapshots."
+                            );
+                        }
+                        println!("If you know the previous root, preview with --previous-root.");
+                    }
+                    for change in &report.changes {
+                        let note = if change.file_changed {
+                            " (file changed; snapshot retained)"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "  #{}: {:?} -> {:?}{note}",
+                            change.id, change.from, change.to
+                        );
+                    }
+                    for skip in &report.skipped {
+                        println!(
+                            "  #{}: left {:?} alone ({})",
+                            skip.id, skip.from, skip.reason
+                        );
+                    }
+                    if report.applied {
+                        println!(
+                            "Repaired {} path(s); no documents were re-ingested.",
+                            report.changes.len()
+                        );
+                    } else if let Some(token) = report.confirmation {
+                        println!(
+                            "Preview only. Repeat with the same options and --confirm {token} to update only these paths."
+                        );
+                    } else {
+                        println!("No paths to repair.");
+                    }
+                }
+            }
             DocCommand::Ls {
                 global,
                 json: as_json,

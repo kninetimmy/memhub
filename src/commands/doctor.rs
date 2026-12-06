@@ -29,6 +29,8 @@ use crate::commands::{index, sync};
 use crate::config::{ProjectConfig, RetrievalMode};
 use crate::db;
 
+mod documents;
+
 /// Ordered worst-to-best so `overall` is `checks.iter().map(|c|
 /// c.status).max()`. Declaration order is the derive order:
 /// `Skipped < Ok < Warn < Error`.
@@ -130,6 +132,14 @@ fn run_with_home(start: &Path, strict: bool, home: Option<PathBuf>) -> Result<Do
         check_schema(&ctx.conn),
         check_render_freshness(&ctx.conn, &ctx.paths.repo_root, &ctx.config),
         check_writes_log_recency(&ctx.conn),
+        documents::check_sources(&ctx).unwrap_or_else(|err| {
+            Check::new(
+                "document_sources",
+                Group::Project,
+                Status::Warn,
+                format!("cannot inspect document sources: {err}"),
+            )
+        }),
     ];
 
     // Config.

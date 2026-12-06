@@ -23,9 +23,16 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::Result;
+use crate::config::PathMatcher;
 use crate::db;
+use crate::fs_identity::native_suffix;
 use crate::models::{DocChunk, Document};
 use crate::retrieval::util::sha256_hex;
+
+pub(super) mod path;
+mod relocation;
+pub(super) use relocation::{LEGACY_MOVE_HINT, MoveEvidence};
+pub use relocation::{RepairReport, repair_paths};
 
 /// Largest chunk body (in chars) before a section is soft-split on
 /// paragraph boundaries. Generous enough that well-structured docs chunk
@@ -70,21 +77,36 @@ fn prepare_doc(file: &Path, title: Option<&str>) -> Result<PreparedDoc> {
     let content = fs::read_to_string(file).map_err(|e| {
         crate::MemhubError::InvalidInput(format!("cannot read {}: {e}", file.display()))
     })?;
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let path_str = canonical.to_string_lossy().into_owned();
+    let canonical = file.canonicalize()?;
+    let path_str = utf8_absolute_key(&canonical)?;
+    Ok(prepare_snapshot(content, &canonical, path_str, title))
+}
+
+fn utf8_absolute_key(path: &Path) -> Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        crate::MemhubError::InvalidInput("an absolute document key requires a UTF-8 path".into())
+    })
+}
+
+fn prepare_snapshot(
+    content: String,
+    canonical: &Path,
+    path_str: String,
+    title: Option<&str>,
+) -> PreparedDoc {
     let byte_len = content.len() as i64;
     let content_hash = sha256_hex(content.as_bytes());
     let resolved_title = title
         .map(str::to_string)
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| derive_title(&content, &canonical));
-    Ok(PreparedDoc {
+        .unwrap_or_else(|| derive_title(&content, canonical));
+    PreparedDoc {
         content,
         path_str,
         byte_len,
         content_hash,
         resolved_title,
-    })
+    }
 }
 
 struct IngestResult {
@@ -236,12 +258,81 @@ pub(super) fn reingest_in_tx(
 /// content replaced every chunk on any stored path. Unarchived paths still
 /// work that way; archived paths refuse until `memhub doc unarchive`.
 pub fn add(start: &Path, file: &Path, title: Option<&str>, actor: &str) -> Result<DocAddOutcome> {
-    let doc = prepare_doc(file, title)?;
+    let file = start.join(file);
+    let canonical = file.canonicalize().map_err(|e| {
+        crate::MemhubError::InvalidInput(format!("cannot resolve {}: {e}", file.display()))
+    })?;
+    let content = fs::read_to_string(&canonical).map_err(|e| {
+        crate::MemhubError::InvalidInput(format!("cannot read {}: {e}", file.display()))
+    })?;
+    ingest_repo(
+        db::open_project(start)?,
+        &canonical,
+        content,
+        title,
+        actor,
+        None,
+    )
+}
 
-    let mut ctx = db::open_project(start)?;
+/// MCP's policy authorized these bytes, not other potential checkout witnesses.
+pub(crate) fn add_confined(
+    ctx: db::ProjectContext,
+    canonical: &Path,
+    title: Option<&str>,
+    actor: &str,
+    deny: &PathMatcher,
+) -> Result<DocAddOutcome> {
+    let content = fs::read_to_string(canonical).map_err(|e| {
+        crate::MemhubError::InvalidInput(format!("cannot read {}: {e}", canonical.display()))
+    })?;
+    ingest_repo(ctx, canonical, content, title, actor, Some(deny))
+}
+
+fn ingest_repo(
+    mut ctx: db::ProjectContext,
+    canonical: &Path,
+    content: String,
+    title: Option<&str>,
+    actor: &str,
+    confined: Option<&PathMatcher>,
+) -> Result<DocAddOutcome> {
+    let root = ctx.paths.repo_root.canonicalize()?;
+    let portable = path::repo_key(&root, canonical);
     let mode = ctx.config.retrieval.mode;
     let tx = ctx.conn.transaction()?;
-    let r = ingest_in_tx(&tx, &doc, actor, mode, None)?;
+    let exact = find_doc_path(&tx, [portable.as_deref(), canonical.to_str()])?;
+    let (selected, stored_key) = if let Some((id, key)) = exact {
+        // An existing absolute key still identifies the same row. A normal
+        // refresh does not change it, even if the file is inside the repo.
+        (Some(id), key)
+    } else if let Some(key) = portable {
+        let moves = match confined {
+            Some(deny) => MoveEvidence::inspect_authorized(
+                &tx,
+                &ctx.paths.repo_root,
+                &key,
+                &sha256_hex(content.as_bytes()),
+                deny,
+                &ctx.config.doc.allowed_dirs,
+            )?,
+            None => MoveEvidence::inspect(&tx, &ctx.paths.repo_root, &[])?,
+        };
+        if let Some(id) = moves.blocked_add(&key) {
+            return Err(crate::MemhubError::InvalidInput(format!(
+                "document #{id}: {LEGACY_MOVE_HINT}"
+            )));
+        }
+        (None, key)
+    } else if canonical.starts_with(&root) {
+        return Err(crate::MemhubError::InvalidInput(
+            "document path is not portable".into(),
+        ));
+    } else {
+        (None, utf8_absolute_key(canonical)?)
+    };
+    let doc = prepare_snapshot(content, canonical, stored_key, title);
+    let r = ingest_in_tx(&tx, &doc, actor, mode, selected)?;
     tx.commit()?;
 
     let enabled_default_recall = r.was_first_doc && maybe_enable_default_doc_recall(&mut ctx)?;
@@ -396,10 +487,37 @@ fn read_global(start: &Path) -> Result<Option<db::ProjectContext>> {
     }
 }
 
-/// Resolve a document by numeric id or by exact/canonical path.
-pub(super) fn resolve_doc_id(tx: &Transaction<'_>, ident: &str) -> Result<Option<i64>> {
+fn find_doc_path<const N: usize>(
+    conn: &Connection,
+    keys: [Option<&str>; N],
+) -> Result<Option<(i64, String)>> {
+    let placeholders = ["?"; N].join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, path FROM documents WHERE project_id = 1 AND path IN ({placeholders})"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(keys))?;
+    let result = rows
+        .next()?
+        .map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?)))
+        .transpose()?;
+    if rows.next()?.is_some() {
+        return Err(crate::MemhubError::InvalidInput(
+            "multiple documents match the path; inspect `memhub doc ls` and use an ID".into(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Resolve an ID first, then a path from the caller's directory. An exact
+/// absolute key also identifies a snapshot whose source is no longer present.
+pub(super) fn resolve_doc_id(
+    conn: &Connection,
+    start: &Path,
+    root: Option<&Path>,
+    ident: &str,
+) -> Result<Option<i64>> {
     if let Ok(id) = ident.parse::<i64>() {
-        let found: Option<i64> = tx
+        let found: Option<i64> = conn
             .query_row("SELECT id FROM documents WHERE id = ?1", params![id], |r| {
                 r.get(0)
             })
@@ -408,24 +526,52 @@ pub(super) fn resolve_doc_id(tx: &Transaction<'_>, ident: &str) -> Result<Option
             return Ok(found);
         }
     }
-    let canonical = fs::canonicalize(ident)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ident.to_string());
-    let by_path: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM documents WHERE path = ?1 OR path = ?2",
-            params![ident, canonical],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(by_path)
+    let argument = Path::new(ident);
+    let canonical_root = root.map(fs::canonicalize).transpose()?;
+    let Some(location) =
+        path::lookup_location(start, root.zip(canonical_root.as_deref()), argument)?
+    else {
+        return Ok(None);
+    };
+    let key =
+        |location: &Path| path::relative_key(native_suffix(location, canonical_root.as_deref()?)?);
+    let portable = key(&location);
+    // Only use canonicalization as alternate spelling for a direct source,
+    // never as a fallback that follows a redirect to a different document.
+    let direct = path::direct_path(&location)
+        .then(|| location.canonicalize().ok())
+        .flatten()
+        .filter(|_| path::direct_path(&location));
+    let direct_portable = direct.as_deref().and_then(key);
+    #[cfg(windows)]
+    let alternate = path::alternate_windows_spelling(&location);
+    #[cfg(not(windows))]
+    let alternate: Option<String> = None;
+    Ok(find_doc_path(
+        conn,
+        [
+            argument.is_absolute().then_some(ident),
+            location.to_str(),
+            alternate.as_deref(),
+            portable.as_deref(),
+            direct.as_deref().and_then(Path::to_str),
+            direct_portable.as_deref(),
+        ],
+    )?
+    .map(|(id, _)| id))
 }
 
 /// Resolve + delete a document and its chunks/embeddings within `tx`.
 /// Connection-agnostic so the caller picks repo vs. global DB. Returns
 /// false (leaving `tx` to roll back) when nothing matched `ident`.
-fn remove_in_tx(tx: &Transaction<'_>, ident: &str, actor: &str) -> Result<bool> {
-    let Some(doc_id) = resolve_doc_id(tx, ident)? else {
+fn remove_in_tx(
+    tx: &Transaction<'_>,
+    start: &Path,
+    root: Option<&Path>,
+    ident: &str,
+    actor: &str,
+) -> Result<bool> {
+    let Some(doc_id) = resolve_doc_id(tx, start, root, ident)? else {
         return Ok(false);
     };
     // Explicit chunk delete first so embeddings + FTS are cleaned without
@@ -448,7 +594,7 @@ fn remove_in_tx(tx: &Transaction<'_>, ident: &str, actor: &str) -> Result<bool> 
 pub fn remove(start: &Path, ident: &str, actor: &str) -> Result<bool> {
     let mut ctx = db::open_project(start)?;
     let tx = ctx.conn.transaction()?;
-    if !remove_in_tx(&tx, ident, actor)? {
+    if !remove_in_tx(&tx, start, Some(&ctx.paths.repo_root), ident, actor)? {
         return Ok(false);
     }
     tx.commit()?;
@@ -466,23 +612,23 @@ pub fn remove_global(start: &Path, ident: &str, actor: &str) -> Result<bool> {
         return Ok(false);
     };
     let tx = g.conn.transaction()?;
-    if !remove_in_tx(&tx, ident, actor)? {
+    if !remove_in_tx(&tx, start, None, ident, actor)? {
         return Ok(false);
     }
     tx.commit()?;
     Ok(true)
 }
 
-fn show_in_conn(conn: &Connection, ident: &str) -> Result<Option<(Document, Vec<DocChunk>)>> {
-    let docs = list_in_conn(conn)?;
-    let parsed_id = ident.parse::<i64>().ok();
-    let canonical = fs::canonicalize(ident)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ident.to_string());
-    let Some(doc) = docs
-        .into_iter()
-        .find(|d| parsed_id == Some(d.id) || d.path == ident || d.path == canonical)
-    else {
+fn show_in_conn(
+    conn: &Connection,
+    start: &Path,
+    root: Option<&Path>,
+    ident: &str,
+) -> Result<Option<(Document, Vec<DocChunk>)>> {
+    let Some(id) = resolve_doc_id(conn, start, root, ident)? else {
+        return Ok(None);
+    };
+    let Some(doc) = list_in_conn(conn)?.into_iter().find(|d| d.id == id) else {
         return Ok(None);
     };
 
@@ -507,7 +653,7 @@ fn show_in_conn(conn: &Connection, ident: &str) -> Result<Option<(Document, Vec<
 
 pub fn show(start: &Path, ident: &str) -> Result<Option<(Document, Vec<DocChunk>)>> {
     let ctx = db::open_project(start)?;
-    show_in_conn(&ctx.conn, ident)
+    show_in_conn(&ctx.conn, start, Some(&ctx.paths.repo_root), ident)
 }
 
 /// Show a document from the machine-global store (M9). Requires this
@@ -515,7 +661,7 @@ pub fn show(start: &Path, ident: &str) -> Result<Option<(Document, Vec<DocChunk>
 /// store does not exist or nothing matched `ident`; never migrates it.
 pub fn show_global(start: &Path, ident: &str) -> Result<Option<(Document, Vec<DocChunk>)>> {
     match read_global(start)? {
-        Some(g) => show_in_conn(&g.conn, ident),
+        Some(g) => show_in_conn(&g.conn, start, None, ident),
         None => Ok(None),
     }
 }

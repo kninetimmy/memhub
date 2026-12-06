@@ -33,6 +33,63 @@ fn refuse(f: &Fixture, request: &Value, error: &str) {
 }
 
 #[test]
+fn doc_relocation_withdraws_a_previously_reviewed_wrapup_archive() {
+    let mut f = Fixture::new();
+    fs::create_dir(f.repo.join("docs")).unwrap();
+    fs::write(
+        f.repo.join("docs/guide.md"),
+        "# Archived review must not win",
+    )
+    .unwrap();
+    fs::write(f.repo.join("witness.md"), "# Unchanged root witness").unwrap();
+    let doc = f.json(&["doc", "add", "--json", "docs/guide.md"]);
+    f.ok(&["doc", "add", "witness.md"]);
+    let root = f.repo.canonicalize().unwrap();
+    let old = root.join("docs/guide.md");
+    for (id, path) in [(1, old.clone()), (2, root.join("witness.md"))] {
+        f.db()
+            .execute(
+                "UPDATE documents SET path = ?1 WHERE id = ?2",
+                params![path.to_str(), id],
+            )
+            .unwrap();
+    }
+    let moved = f.temp.path().join("moved");
+    fs::rename(&f.repo, &moved).unwrap();
+    f.repo = moved;
+    // Wrap-up requires the registered root to match; repair does not.
+    f.ok(&["doc", "ls"]);
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    let source = f.repo.join("docs/guide.md");
+    let witness = f.repo.join("witness.md");
+    fs::remove_file(&source).unwrap();
+    fs::remove_file(&witness).unwrap();
+    let prior = scan(&f);
+    let item = row_item(&prior, "out_of_date_document", 1);
+    assert_eq!(item["offer"]["actions"], json!(["keep", "archive"]));
+    let approved = request(&prior, item, "archive");
+
+    fs::write(source, "# Even edited contents count as a possible move").unwrap();
+    fs::write(witness, "# Unchanged root witness").unwrap();
+    let current = scan(&f);
+    let item = row_item(&current, "out_of_date_document", 1);
+    assert_eq!(item["offer"]["actions"], json!(["keep"]));
+    refuse(&f, &approved, "missing, changed");
+    let shown = f.json(&["doc", "show", "1", "--json"]);
+    assert_eq!(shown["path"], old.to_str().unwrap());
+    assert_eq!(shown["title"], doc["title"]);
+    let archived_at: Option<String> = f
+        .db()
+        .query_row(
+            "SELECT archived_at FROM documents WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(archived_at.is_none());
+}
+
+#[test]
 fn wrapup_apply_stages_exact_stock_shell_data_then_requires_separate_acceptance() {
     let f = Fixture::new();
     let key = "--key with spaces, quotes and $";

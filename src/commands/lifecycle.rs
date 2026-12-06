@@ -61,7 +61,7 @@ pub fn set_doc_archive(
     check_reason(reason)?;
     let mut ctx = db::open_project(start)?;
     let tx = ctx.conn.transaction()?;
-    let id = super::doc::resolve_doc_id(&tx, ident)?
+    let id = super::doc::resolve_doc_id(&tx, start, Some(&ctx.paths.repo_root), ident)?
         .ok_or_else(|| MemhubError::InvalidInput(format!("no document matched '{ident}'")))?;
     set_doc_archive_in_tx(&tx, id, reason, actor)?;
     tx.commit()?;

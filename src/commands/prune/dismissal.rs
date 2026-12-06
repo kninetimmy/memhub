@@ -94,7 +94,7 @@ pub(super) fn record(tx: &rusqlite::Transaction<'_>, id: &str, actor: &str) -> R
 fn schema_has_dismissals(conn: &Connection) -> Result<bool> {
     let schema = db::ledger_schema(conn)?;
     match schema.as_deref() {
-        Some(db::PRUNE_DISMISSALS_MIGRATION) => Ok(true),
+        Some(db::PRUNE_DISMISSALS_MIGRATION | db::DOCUMENT_FORMER_ROOT_MIGRATION) => Ok(true),
         Some(db::MEMORY_LIFECYCLE_MIGRATION) => Ok(false),
         _ => Err(MemhubError::InvalidInput(format!(
             "prune dismiss cannot write schema {}; run `memhub upgrade` and try again",

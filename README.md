@@ -674,6 +674,8 @@ Worth knowing:
 
 - Docs are excluded from `memhub export`. They are file-backed, so re-run `doc add` on another machine.
 - Re-ingesting an unchanged file is a no-op, and changed content replaces every chunk in place.
+- Before checkout-relative paths, repo documents stored absolute source paths. Now new in-repo documents store paths like `docs/spec.md`; external and `--global` sources still use absolute paths.
+- After moving a checkout, run `memhub doc repair-paths` to preview repairs for missing legacy paths. If no single previous root can be inferred, supply `--previous-root "<old checkout>"`. Review the mapping, then repeat the command with `--confirm <token>` if it is correct. Repair only relinks the stored snapshot; run `doc add` separately to pick up edits.
 - Before archiving, those re-ingest rules applied to every stored path and every ingested chunk could count toward `available_docs`. Now an archived document's chunks stay out of recall and its counts, and you must `memhub doc unarchive` before re-ingesting it.
 - `memhub doc ls / show / rm` manage what's ingested, and the `/doc` skill wraps `doc add`.
 - Set `include_docs_in_default = false` in config for strict opt-in.
