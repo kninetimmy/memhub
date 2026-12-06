@@ -360,7 +360,16 @@ fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_mem
         new.join("worktree-only.jsonl")
     );
     let archive = Path::new(report["archive_path"].as_str().unwrap());
-    assert!(archive.starts_with(f.repo.join(".memhub/transcripts")));
+    let expected_dir = f
+        .repo
+        .canonicalize()
+        .unwrap()
+        .join(".memhub")
+        .join("transcripts");
+    assert_eq!(
+        archive.canonicalize().unwrap().parent(),
+        Some(expected_dir.as_path())
+    );
     assert_eq!(
         zstd::decode_all(fs::File::open(archive).unwrap()).unwrap(),
         body

@@ -1223,9 +1223,19 @@ impl ServerHandler for MemhubServer {
                 }
             });
         }
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
-            .await
+        let call = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context));
+        #[cfg(feature = "metrics")]
+        if self.binding.memory_root() != self.binding.code_root() {
+            return crate::db::with_bound_claude_checkout(
+                self.binding.memory_root(),
+                self.binding.code_root(),
+                call,
+            )
+            .await;
+        }
+        call.await
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {

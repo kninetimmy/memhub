@@ -14,9 +14,12 @@ pub struct DiscoveryReport {
     pub automatic_dir: PathBuf,
     pub can_use_automatic: bool,
     pub switched: bool,
+    #[serde(skip)]
+    config_path: PathBuf,
 }
 
-pub fn run(start: &Path, approved: bool) -> Result<DiscoveryReport> {
+/// Preview without an approved selection, or revalidate that selection before editing.
+pub(crate) fn run(start: &Path, approved: Option<&DiscoveryReport>) -> Result<DiscoveryReport> {
     // Do not open the DB: even previewing must not scrape or prune historical sessions.
     let paths = db::discover_paths(start)?;
     let mut raw = std::fs::read_to_string(&paths.config_path)?;
@@ -32,8 +35,18 @@ pub fn run(start: &Path, approved: bool) -> Result<DiscoveryReport> {
     let can_use_automatic = configured_dir
         .as_ref()
         .is_some_and(|dir| is_conventional_claude_dir(dir) && dir != &automatic_dir);
-    let switched = approved && can_use_automatic;
-    if switched {
+    if let Some(displayed) = approved {
+        if !can_use_automatic
+            || paths.config_path != displayed.config_path
+            || configured_dir.as_deref().map(Path::as_os_str)
+                != displayed.configured_dir.as_deref().map(Path::as_os_str)
+            || automatic_dir != displayed.automatic_dir
+        {
+            return Err(MemhubError::InvalidInput(
+                "Claude transcript discovery selection changed; rerun `memhub transcript discover` to review the current paths"
+                    .to_string(),
+            ));
+        }
         clear_override(&mut raw)?;
         super::super::hook::write_atomic(&paths.config_path, raw.as_bytes())?;
     }
@@ -41,7 +54,8 @@ pub fn run(start: &Path, approved: bool) -> Result<DiscoveryReport> {
         configured_dir,
         automatic_dir,
         can_use_automatic,
-        switched,
+        switched: approved.is_some(),
+        config_path: paths.config_path,
     })
 }
 
