@@ -1825,11 +1825,13 @@ refuses rather than creating an executable that PATH did not select.
 
 Now the preview shows the first `memhub` found on PATH and Cargo's
 destination, compared by filesystem identity (including hard links).
-`--dry-run` does not build, replace executables, or run migrations.
-Existing registry discovery opens the global SQLite store and can create
-a missing `known_projects` table in an older store. When the paths name
-different files, or Cargo's copy is absent, the user must confirm
-replacing the PATH executable or supply `--yes`. A real upgrade refused
+`--dry-run` does not build, replace executables, or run migrations. The
+human heading used to say “no changes made”; it now states that there is
+no executable replacement or database migration. Registry discovery still
+opens the global SQLite store and can create a missing `known_projects`
+table in an older store. When the paths name different files, or Cargo's
+copy is absent, the user must confirm replacing the PATH executable or
+supply `--yes`. A real upgrade refused
 for lack of approval stops before building or opening databases.
 This rule applies to **every** PATH/Cargo mismatch, not just
 `~/.local/bin/memhub`. Only a recognized native Memhub file can be replaced.
@@ -1906,10 +1908,16 @@ still run best-effort. Before #491, optional GC ran unless `--no-gc` was
 set, with no check on executable location or identity. Its temp sweep
 repeated the Windows preflight sweep. Now optional GC handles build
 artifacts and backup retention, not temp shims, in both the real run and
-the human dry-run report. Both skip optional GC with `--no-gc`, when
-either installation's named or resolved path matches a cleanup location,
-or when an existing installation's identity cannot be verified. On
-Windows, upgrade retains its own guarded temp sweep even with `--no-gc`.
+the human dry-run report. An earlier guard compared only the named and
+final resolved executable paths (and could skip GC based solely on a
+`memhub-upgrade-` filename). An intermediate link could still be removed
+from a cleanup directory. Now both runs skip optional GC with `--no-gc`,
+if the PATH or Cargo executable traverses a cleanup location, including via
+intermediate file or directory links, or if the paths cannot be verified
+as separate. An executable's filename alone does not block optional GC.
+When optional GC runs, its build-artifact and backup-retention rules are
+unchanged. This guard does not lock out concurrent filesystem changes.
+On Windows, upgrade retains its own guarded temp sweep even with `--no-gc`.
 On Unix, the temp sweep runs only when optional GC runs, now with the
 same identity protection. Standalone GC still sweeps old temp shims
 without the upgrade-specific guard.

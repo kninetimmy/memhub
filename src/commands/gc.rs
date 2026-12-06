@@ -76,6 +76,11 @@ use crate::{MemhubError, Result};
 
 /// Cargo profiles whose `deps/` accumulate stale hashes.
 const PROFILES: &[&str] = &["debug", "release"];
+const PROFILE_GC_DIRS: [&str; 5] = ["deps", ".fingerprint", "build", "examples", "incremental"];
+const BACKUP_GC_DIRS: [&str; 2] = ["rendered", "markdown"];
+
+mod upgrade_guard;
+pub(super) use upgrade_guard::skip_reason as upgrade_skip_reason;
 
 /// A cargo metadata hash is lowercase hex; historically 16 chars but be
 /// lenient on the low end so older artifacts still match.
@@ -681,7 +686,7 @@ fn backups_retention(root: &Path, dry_run: bool, delete: bool, out: &mut GcOutco
     let backups_dir = memhub_dir.join("backups");
     let will_delete = delete && !dry_run;
 
-    for subdir in ["rendered", "markdown"] {
+    for subdir in BACKUP_GC_DIRS {
         let dir = backups_dir.join(subdir);
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
@@ -862,9 +867,9 @@ fn run_with_options_in_temp(
     let target = root.join("target");
     for profile in PROFILES {
         let profile_dir = target.join(profile);
-        let fingerprint = profile_dir.join(".fingerprint");
+        let [deps, fingerprint, build, examples, incremental] =
+            PROFILE_GC_DIRS.map(|dir| profile_dir.join(dir));
 
-        let deps = profile_dir.join("deps");
         if deps.is_dir() {
             prune_profile(
                 profile,
@@ -878,7 +883,6 @@ fn run_with_options_in_temp(
         }
 
         // U2: build/<stem>-<hash> OUT_DIRs — always on, owned stems only.
-        let build = profile_dir.join("build");
         if build.is_dir() {
             prune_build(
                 profile,
@@ -891,17 +895,13 @@ fn run_with_options_in_temp(
         }
 
         // U2: examples/ hash-suffixed byproducts — always on.
-        let examples = profile_dir.join("examples");
         if examples.is_dir() {
             prune_examples(profile, &examples, options.dry_run, &mut out);
         }
 
         // U5(a): superseded incremental/memhub-* sessions — opt-in.
-        if options.prune_superseded_incremental {
-            let incremental = profile_dir.join("incremental");
-            if incremental.is_dir() {
-                prune_incremental(profile, &incremental, options.dry_run, &mut out);
-            }
+        if options.prune_superseded_incremental && incremental.is_dir() {
+            prune_incremental(profile, &incremental, options.dry_run, &mut out);
         }
     }
 

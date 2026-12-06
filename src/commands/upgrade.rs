@@ -565,42 +565,7 @@ fn gc_skip_reason(
     let Ok(target) = preview.target() else {
         return Some("upgrade blocked");
     };
-    let in_gc_location = |path: &Path| {
-        path.file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("memhub-upgrade-"))
-            || [
-                "target",
-                ".memhub/backups/rendered",
-                ".memhub/backups/markdown",
-            ]
-            .into_iter()
-            .any(|dir| {
-                let dir = cwd.join(dir);
-                path.starts_with(&dir) || dir.canonicalize().is_ok_and(|dir| path.starts_with(dir))
-            })
-    };
-    if in_gc_location(&target.path) || in_gc_location(&target.resolved) {
-        return Some("the active executable is in a GC location");
-    }
-    if file_identity(&target.resolved).is_err() {
-        return Some("cannot verify the active executable for cleanup");
-    }
-    match existing_cleanup_entry(&preview.cargo_bin) {
-        Ok(None) => {}
-        Ok(Some(path)) => {
-            let Ok(resolved) = path
-                .canonicalize()
-                .and_then(|resolved| file_identity(&resolved).map(|_| resolved))
-            else {
-                return Some("cannot verify the Cargo destination for cleanup");
-            };
-            if in_gc_location(path) || in_gc_location(&resolved) {
-                return Some("the Cargo destination is in a GC location");
-            }
-        }
-        Err(_) => return Some("cannot verify the Cargo destination for cleanup"),
-    }
-    None
+    crate::commands::gc::upgrade_skip_reason(cwd, &target.path, &preview.cargo_bin)
 }
 
 /// The `--finish` re-exec: `--json`, `--no-hooks`, `--no-prune-scan` and `--also`. Kept
@@ -1429,7 +1394,7 @@ fn dry_run_report(cwd: &Path, args: &UpgradeArgs, preview: &executable::Preview)
         return Ok(());
     }
 
-    println!("memhub upgrade --dry-run (no changes made)");
+    println!("memhub upgrade --dry-run (no executable replacement or database migrations)");
     if cfg!(windows)
         && preview
             .target()

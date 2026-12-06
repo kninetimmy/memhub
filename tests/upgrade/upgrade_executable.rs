@@ -399,11 +399,23 @@ fn upgrade_preserves_distinct_cargo_alias_in_cleanup_locations() {
             cmd
         };
         let preview = assert_ok(upgrade().arg("--dry-run").output().unwrap());
+        assert!(preview.contains("no executable replacement or database migrations"));
         let out = assert_ok(upgrade().arg("--yes").output().unwrap());
-        if location != "old-exe" {
+        if location == "rendered-backup" {
             let skip = "skipped (the Cargo destination is in a GC location)";
             assert!(preview.contains(skip), "{preview}");
             assert!(out.contains(skip), "{out}");
+        } else {
+            // The dedicated sweeps guard these locations; neither should
+            // suppress unrelated build GC (even with a staging-style name).
+            for text in [&preview, &out] {
+                assert!(
+                    text.lines().any(|line| {
+                        line.contains("target gc:") && line.contains("nothing to reclaim")
+                    }),
+                    "{text}"
+                );
+            }
         }
         assert!(fs::symlink_metadata(&f.cargo).unwrap().is_symlink());
         assert_eq!(
@@ -523,6 +535,97 @@ fn upgrade_preserves_intermediate_staging_links_with_default_gc() {
     assert!(fresh_portable && unchanged_cargo);
     assert!(migrated);
     assert!(!stale_shim.exists() && !stale_build.exists() && current_build.is_file());
+}
+
+#[test]
+fn upgrade_preserves_intermediate_build_artifact_links() {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut failures = Vec::new();
+    for location in ["PATH", "Cargo"] {
+        let f = Fixture::new();
+        f.prepare_db();
+        f.stub_cargo();
+        let deps = f.source.join("target/debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        let stale = deps.join("memhub-aaaaaaaa.exe");
+        let newer = deps.join("memhub-bbbbbbbb.exe");
+        let (entry, other) = if location == "PATH" {
+            (&f.portable, &f.cargo)
+        } else {
+            (&f.cargo, &f.portable)
+        };
+        let target = f.scratch.path().join("real.exe");
+        copy_prior_build(&target);
+        copy_prior_build(other);
+        symlink_file(&target, &stale).unwrap();
+        symlink_file(&stale, entry).unwrap();
+        File::options()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&stale)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        fs::write(&newer, b"newer artifact").unwrap();
+        let old = fs::read(&target).unwrap();
+        let fresh = fs::read(BUILT).unwrap();
+        let runnable = |path: &Path| {
+            f.command(path)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        assert!(runnable(&f.portable) && runnable(&f.cargo));
+        assert!(fs::read(&f.portable).unwrap() == old && fs::read(&f.cargo).unwrap() == old);
+        assert!(old != fresh && !f.migrated());
+
+        let upgrade = || {
+            let mut cmd = f.command(BUILT);
+            cmd.args(["upgrade", "--no-hooks", "--no-skills", "--no-prune-scan"]);
+            cmd
+        };
+        let preview = assert_ok(upgrade().arg("--dry-run").output().unwrap());
+        assert!(stale.is_symlink() && !f.migrated());
+        let out = upgrade().arg("--yes").output().unwrap();
+        let output = String::from_utf8_lossy(&out.stdout);
+        let skip = if location == "PATH" {
+            "skipped (the active executable is in a GC location)"
+        } else {
+            "skipped (the Cargo destination is in a GC location)"
+        };
+        let link_intact = fs::read_link(&stale).is_ok_and(|p| p == target);
+        let runnable = [runnable(&f.portable), runnable(&f.cargo)];
+        let correct_bytes = [
+            fs::read(&f.portable).is_ok_and(|bytes| bytes == fresh),
+            fs::read(&f.cargo).is_ok_and(|bytes| bytes == old),
+        ];
+        let migrated = f.migrated();
+        eprintln!(
+            "{location}: exit={:?}; intermediate link intact={link_intact}; PATH/Cargo runnable={runnable:?}; \
+             PATH fresh/Cargo unchanged via installed names={correct_bytes:?}; ledger entry present={migrated}",
+            out.status.code()
+        );
+        for (phase, text) in [("preview", preview.as_str()), ("actual", output.as_ref())] {
+            let gc = text.lines().find(|line| line.contains("target gc:"));
+            eprintln!("{location} {phase}: {gc:?}");
+        }
+        if !(out.status.success()
+            && preview.contains(skip)
+            && output.contains(skip)
+            && link_intact
+            && fs::read_link(entry).is_ok_and(|p| p == stale)
+            && newer.is_file()
+            && runnable == [true, true]
+            && correct_bytes == [true, true]
+            && migrated)
+        {
+            failures.push(location);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "upgrade broke these cases: {failures:?}"
+    );
 }
 
 #[test]
