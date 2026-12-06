@@ -1177,6 +1177,13 @@ from the current checkout on every archive or optional metrics lookup;
 enabling does not save that inferred path. A nonempty setting takes precedence,
 even if its folder is missing. Disable with `memhub metrics disable`.
 
+Claude Code replaces every non-ASCII-alphanumeric character in the checkout
+path with a dash: `/repo/.claude/worktrees/topic_fix` becomes
+`-repo--claude-worktrees-topic-fix`. For names over 200 characters, Memhub
+uses the current Claude Code format: the first 200 characters, a dash, and
+the base-36 path hash. If an older Claude Code version used a different hash,
+set the exact folder as an explicit override; Memhub does not scan by prefix.
+
 After a checkout move, `memhub transcript discover` shows the configured
 Claude folder and the current checkout default, even before Claude creates
 the new folder. For a different conventional `.claude/projects/<encoded-root>`

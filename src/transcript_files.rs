@@ -58,9 +58,57 @@ pub(crate) fn is_conventional_claude_dir(path: &Path) -> bool {
 }
 
 pub(crate) fn encode_claude_project_dir(abs: &Path) -> String {
+    const LIMIT: usize = 200;
     let path_str = abs.to_string_lossy();
-    let stripped = path_str.strip_prefix(r"\\?\").unwrap_or(path_str.as_ref());
-    stripped.replace(['/', '\\', ':'], "-")
+    // Rust canonicalization adds a Windows verbatim prefix; Claude uses native DOS/UNC spelling.
+    let unc;
+    let path = if let Some(share) = path_str.strip_prefix(r"\\?\UNC\") {
+        unc = format!(r"\\{share}");
+        unc.as_str()
+    } else {
+        path_str.strip_prefix(r"\\?\").unwrap_or(&path_str)
+    };
+    #[cfg(target_os = "macos")]
+    use unicode_normalization::UnicodeNormalization;
+    #[cfg(target_os = "macos")]
+    let normalized: String = path.nfc().collect();
+    #[cfg(target_os = "macos")]
+    let path = normalized.as_str();
+
+    // The vendor regex replaces one UTF-16 code unit at a time, even for supplementary characters.
+    let mut units = path.encode_utf16();
+    let mut encoded: String = units
+        .by_ref()
+        .take(LIMIT)
+        .map(|unit| {
+            char::from_u32(u32::from(unit))
+                .filter(char::is_ascii_alphanumeric)
+                .unwrap_or('-')
+        })
+        .collect();
+    if units.next().is_some() {
+        encoded.push('-');
+        encoded.extend(claude_path_hash(path));
+    }
+    encoded
+}
+
+// Matches the transcript project key in Claude Code 2.1.332 and Agent SDK 0.3.332.
+fn claude_path_hash(path: &str) -> impl Iterator<Item = char> {
+    let mut hash = path
+        .encode_utf16()
+        .fold(0_i32, |h, unit| {
+            h.wrapping_mul(31).wrapping_add(i32::from(unit))
+        })
+        .unsigned_abs();
+    let mut digits = Vec::new();
+    loop {
+        digits.push(char::from_digit(hash % 36, 36).unwrap());
+        hash /= 36;
+        if hash == 0 {
+            return digits.into_iter().rev();
+        }
+    }
 }
 
 pub fn claude_session_id_from_path(path: &Path) -> Option<String> {
@@ -149,8 +197,46 @@ mod tests {
             "C--Users-Kninetimmy-memhub"
         );
         assert_eq!(
-            encode_claude_project_dir(Path::new("/Users/foo/memhub")),
-            "-Users-foo-memhub"
+            encode_claude_project_dir(Path::new("/repo/.claude/worktrees/Tópïc_😀")),
+            "-repo--claude-worktrees-T-p-c---"
+        );
+        assert_eq!(
+            encode_claude_project_dir(Path::new(
+                r"\\?\UNC\server\share\.claude\worktrees\topic_fix"
+            )),
+            "--server-share--claude-worktrees-topic-fix"
+        );
+    }
+
+    #[test]
+    fn claude_project_dir_hashes_only_paths_beyond_the_200_unit_limit() {
+        // Expected names from Anthropic's published Agent SDK 0.3.332 encoder.
+        let unix_pad = "a".repeat(170);
+        let win_pad = "a".repeat(168);
+        let unix = format!("/repo/{unix_pad}/.claude/worktrees/topic");
+        let win = format!(r"\\?\C:\repo\{win_pad}\.claude\worktrees\topic");
+        let unix_key = format!("-repo-{unix_pad}--claude-worktrees-topic");
+        let win_key = format!("C--repo-{win_pad}--claude-worktrees-topic");
+        assert_eq!(unix_key.len(), 200);
+        assert_eq!(win_key.len(), 200);
+        assert_eq!(encode_claude_project_dir(Path::new(&unix)), unix_key);
+        assert_eq!(encode_claude_project_dir(Path::new(&win)), win_key);
+        for (path, expected) in [
+            (format!("{unix}A"), format!("{unix_key}-l83ps1")),
+            (format!("{unix}B"), format!("{unix_key}-l83ps2")),
+            (format!("{unix}_😀"), format!("{unix_key}-bgy0hu")),
+            (format!("{win}_A"), format!("{win_key}-dazu4u")),
+        ] {
+            assert_eq!(encode_claude_project_dir(Path::new(&path)), expected);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_project_dir_uses_composed_macos_path_spelling() {
+        assert_eq!(
+            encode_claude_project_dir(Path::new("/repo/.claude/worktrees/Cafe\u{301}")),
+            "-repo--claude-worktrees-Caf-"
         );
     }
 }

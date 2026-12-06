@@ -750,15 +750,11 @@ mod tests {
 
     #[test]
     fn detect_transcripts_dir_encodes_path_correctly() {
-        // White-box: verify the path encoding logic by checking a known
-        // repo root. We only verify the encoded string shape, not the
-        // filesystem probe, so this is pure.
-        let root = std::path::Path::new("/Users/alice/my-project");
-        // Simulate what detect_claude_transcripts_dir does, without
-        // needing HOME or a real directory.
-        let abs_str = root.to_string_lossy();
-        let encoded = format!("-{}", abs_str.trim_start_matches('/').replace('/', "-"));
-        assert_eq!(encoded, "-Users-alice-my-project");
+        let root = Path::new("/repo/.claude/worktrees/topic_fix");
+        assert_eq!(
+            crate::transcript_files::encode_claude_project_dir(root),
+            "-repo--claude-worktrees-topic-fix"
+        );
     }
 
     #[test]

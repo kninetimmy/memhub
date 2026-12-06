@@ -76,17 +76,8 @@ impl Fixture {
     }
 
     fn automatic_dir(&self) -> PathBuf {
-        self.automatic_dir_for(&self.repo)
-    }
-
-    fn automatic_dir_for(&self, checkout: &Path) -> PathBuf {
-        let root = checkout.canonicalize().unwrap();
-        let root = root.to_string_lossy();
-        let encoded = root
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&root)
-            .replace(['/', '\\', ':'], "-");
-        self.home.join(".claude/projects").join(encoded)
+        let name = self.repo.file_name().unwrap().to_str().unwrap();
+        claude_fixture_dir(&self.home, self.temp.path(), &format!("-{name}"))
     }
 
     fn move_checkout(&mut self) {
@@ -218,6 +209,21 @@ impl Fixture {
     }
 }
 
+// Only the temp root is dynamic. Each caller supplies the expected fixture suffix.
+pub(super) fn claude_fixture_dir(home: &Path, temp_root: &Path, suffix: &str) -> PathBuf {
+    let root = temp_root.canonicalize().unwrap();
+    let root = root.to_str().unwrap();
+    let prefix = root
+        .strip_prefix(r"\\?\")
+        .unwrap_or(root)
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .collect::<Vec<_>>()
+        .join("-");
+    assert!((prefix.len() + suffix.len()) <= 200);
+    home.join(".claude/projects")
+        .join(format!("{prefix}{suffix}"))
+}
+
 pub(super) fn session(dir: &Path, id: &str, input: i64) -> Vec<u8> {
     fs::create_dir_all(dir).unwrap();
     let body = format!(
@@ -277,7 +283,7 @@ fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_mem
             "fixture",
         ],
     );
-    let worktree = f.repo.join("nested-worktree");
+    let worktree = f.repo.join(".claude/worktrees/topic_fix");
     super::mcp_protocol::git(
         &f.repo,
         &[
@@ -292,7 +298,11 @@ fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_mem
     fs::create_dir(&subdir).unwrap();
     assert!(!worktree.join(".memhub").exists());
     let old = f.automatic_dir();
-    let new = f.automatic_dir_for(&worktree);
+    let new = claude_fixture_dir(
+        &f.home,
+        f.temp.path(),
+        "-checkout-before--claude-worktrees-topic-fix",
+    );
     let history = session(&old, "primary-only", 99);
     f.set_override(&old);
     let before = fs::read(f.config_path()).unwrap();
@@ -325,6 +335,13 @@ fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_mem
     );
     #[cfg(feature = "metrics")]
     {
+        let out = f.run_from(&subdir, &["metrics", "enable"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("will check again automatically"));
         let enabled = run(&["metrics", "enable", "--json"]);
         assert_eq!(enabled["auto_detected"], false);
         assert!(enabled["auto_detected_dir"].is_null());

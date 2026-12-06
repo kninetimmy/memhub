@@ -869,23 +869,15 @@ fn structured(reply: &Value) -> &Value {
 
 #[test]
 fn transcript_session_scraper_full_mcp_honors_bound_checkout_and_memory_storage() {
-    use super::transcript_discovery::session;
+    use super::transcript_discovery::{claude_fixture_dir, session};
     use std::fs;
 
     let fixture = BoundFixture::new();
     let home = fixture.launch.join(".test-home");
     fs::create_dir(&home).unwrap();
-    let automatic = |checkout: &Path| {
-        let root = BoundFixture::canonical(checkout);
-        home.join(".claude/projects").join(
-            root.strip_prefix(r"\\?\")
-                .unwrap_or(&root)
-                .replace(['/', '\\', ':'], "-"),
-        )
-    };
-    let primary_dir = automatic(&fixture.primary);
-    let selected_dir = automatic(&fixture.worktree_a);
-    let second_dir = automatic(&fixture.worktree_b);
+    let primary_dir = claude_fixture_dir(&home, fixture._temp.path(), "-primary");
+    let selected_dir = claude_fixture_dir(&home, fixture._temp.path(), "-worktree-a");
+    let second_dir = claude_fixture_dir(&home, fixture._temp.path(), "-worktree-b");
     session(&primary_dir, "primary-only", 99);
     let selected_body = session(&selected_dir, "selected-only", 7);
     let config_path = fixture.primary.join(".memhub/config.toml");

@@ -1721,8 +1721,9 @@ pub fn run(cli: Cli) -> Result<()> {
                         println!("Claude transcripts dir (automatic, not saved): {dir}");
                     } else if r.config.claude_transcripts_dir.is_empty() {
                         println!(
-                            "Note: claude_transcripts_dir not detected. Set manually in \
-                             .memhub/config.toml under [metrics] if session accounting is desired."
+                            "Claude transcript folder not found yet. Metrics will check again \
+                             automatically. Set [metrics] claude_transcripts_dir only to use a \
+                             custom folder."
                         );
                     } else {
                         println!(

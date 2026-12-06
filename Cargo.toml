@@ -63,6 +63,9 @@ zstd = "0.13"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # Platform O_NOFOLLOW/O_NONBLOCK flags for prune reads.
 
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1" # Claude Code composes macOS paths before encoding them.
+
 [features]
 # Metrics is deliberately hibernated: normal builds contain none of its
 # runtime, CLI, MCP, rendering, scraping, or calibration surfaces. The
