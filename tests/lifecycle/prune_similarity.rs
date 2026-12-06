@@ -805,7 +805,7 @@ fn oversized_document_title_is_evidence_only_in_scan_and_post_change() {
 }
 
 #[test]
-fn document_actions_from_a_subdirectory_only_target_the_canonical_ingest_row() {
+fn document_actions_from_a_subdirectory_only_target_the_portable_ingest_row() {
     let f = fixture();
     let nested = f.repo.join("nested");
     fs::create_dir(&nested).unwrap();
@@ -813,13 +813,15 @@ fn document_actions_from_a_subdirectory_only_target_the_canonical_ingest_row() {
     let body = format!("# Guide v1.0 only\n\n{CLAIM}");
     fs::write(&doc, &body).unwrap();
     fs::write(nested.join("guide.md"), "A different document.").unwrap();
-    fs::write(f.repo.join("legacy.md"), &body).unwrap();
+    fs::create_dir(f.repo.join("legacy")).unwrap();
+    fs::write(f.repo.join("legacy/guide.md"), &body).unwrap();
+    fs::write(f.repo.join("legacy/only.md"), &body).unwrap();
     let original = f.json(&["doc", "add", "--json", "guide.md"]);
     let db = f.db();
     db.execute_batch(
         "INSERT INTO documents(id,path,title,content_hash,byte_len) VALUES
-             (20,'guide.md','Relative alias','old',1),
-             (21,'legacy.md','Relative only','old',1);",
+             (20,'legacy//guide.md','Relative alias','old',1),
+             (21,'legacy//only.md','Relative only','old',1);",
     )
     .unwrap();
     for row in [20, 21] {

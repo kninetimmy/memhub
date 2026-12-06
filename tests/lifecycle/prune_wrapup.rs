@@ -33,6 +33,37 @@ fn refuse(f: &Fixture, request: &Value, error: &str) {
 }
 
 #[test]
+fn doc_relocation_withdraws_a_previously_reviewed_wrapup_archive() {
+    let f = Fixture::new();
+    fs::create_dir(f.repo.join("docs")).unwrap();
+    let source = f.repo.join("docs/guide.md");
+    fs::write(&source, "# Archived review must not win").unwrap();
+    let doc = f.json(&["doc", "add", "--json", "docs/guide.md"]);
+    let old = f.temp.path().join("vanished/docs/guide.md");
+    f.db()
+        .execute(
+            "UPDATE documents SET path = ?1 WHERE id = 1",
+            [old.to_str()],
+        )
+        .unwrap();
+    fs::remove_file(&source).unwrap();
+    let prior = scan(&f);
+    let item = row_item(&prior, "out_of_date_document", 1);
+    assert_eq!(item["offer"]["actions"], json!(["keep", "archive"]));
+    let approved = request(&prior, item, "archive");
+
+    fs::write(source, "# Even edited contents count as a possible move").unwrap();
+    let current = scan(&f);
+    let item = row_item(&current, "out_of_date_document", 1);
+    assert_eq!(item["offer"]["actions"], json!(["keep"]));
+    refuse(&f, &approved, "missing, changed");
+    let shown = f.json(&["doc", "show", "1", "--json"]);
+    assert_eq!(shown["path"], old.to_str().unwrap());
+    assert_eq!(shown["title"], doc["title"]);
+    assert!(shown["archived_at"].is_null());
+}
+
+#[test]
 fn wrapup_apply_stages_exact_stock_shell_data_then_requires_separate_acceptance() {
     let f = Fixture::new();
     let key = "--key with spaces, quotes and $";

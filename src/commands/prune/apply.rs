@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 use super::*;
 use crate::commands::{doc, fact, lifecycle, pending_write, task};
 
-mod binding;
+pub(super) mod binding;
 use binding::Binding;
 
 const VERSION: u8 = 1;

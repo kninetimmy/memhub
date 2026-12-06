@@ -561,8 +561,8 @@ impl MemhubServer {
         // agent-supplied filesystem path, so it is canonicalized and
         // checked against the repo root / [doc] allowed_dirs / deny_list
         // independently, BEFORE calling into the CLI-shared
-        // `commands::doc::add` — which stays deliberately unrestricted for
-        // the user-typed CLI path (see `commands::doc::prepare_doc`).
+        // `commands::doc::add` - which still accepts user-typed CLI sources
+        // outside the repo without applying the MCP allowlist or deny-list.
         let confined_path = {
             let ctx = crate::db::open_project(self.project_root()?).map_err(map_tool_error)?;
             confine_doc_add_path(
@@ -2723,8 +2723,7 @@ impl From<commands::metrics::MetricsToolData> for MetricsToolResponse {
 /// bad allowlist entry is a config data issue, not grounds to refuse
 /// every other call.
 ///
-/// Deliberately NOT reused by `commands::doc::prepare_doc`, which stays
-/// unrestricted for the user-typed CLI `doc add` path.
+/// Deliberately NOT reused by the user-typed CLI `doc add` path.
 fn confine_doc_add_path(
     repo_root: &Path,
     allowed_dirs: &[PathBuf],
@@ -4262,7 +4261,8 @@ mod tests {
     fn mcp_doc_add_accepts_path_inside_repo_root() {
         let temp = tempdir().expect("tempdir");
         init::run(temp.path()).expect("init");
-        let doc = temp.path().join("spec.md");
+        let doc = temp.path().join("docs/spec.md");
+        std::fs::create_dir(doc.parent().unwrap()).expect("create docs dir");
         std::fs::write(&doc, "# Spec\n\nbody\n").expect("write doc");
 
         let server = MemhubServer::new(temp.path().to_path_buf());
@@ -4280,6 +4280,7 @@ mod tests {
             .expect("in-repo doc_add should succeed");
 
         assert_eq!(result.0.status, "created");
+        assert_eq!(result.0.path, "docs/spec.md");
     }
 
     #[test]
@@ -4342,6 +4343,7 @@ mod tests {
             .expect("allowlisted external path should succeed");
 
         assert_eq!(result.0.status, "created");
+        assert_eq!(result.0.path, doc.canonicalize().unwrap().to_str().unwrap());
     }
 
     #[test]

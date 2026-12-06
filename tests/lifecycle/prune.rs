@@ -125,6 +125,8 @@ impl Fixture {
     }
 }
 
+#[path = "doc_relocation.rs"]
+mod doc_relocation;
 #[path = "prune_similarity.rs"]
 mod similarity;
 #[cfg(windows)]

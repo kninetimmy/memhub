@@ -1,0 +1,376 @@
+//! Explicit path-only repair of missing, legacy absolute sources.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use serde::Serialize;
+
+use crate::commands::prune::LocalDatabaseBinding;
+use crate::db::{self, ProjectPaths};
+use crate::fs_identity::{FileIdentity, file_info, is_link_or_reparse_point};
+use crate::retrieval::util::sha256_hex;
+use crate::{MemhubError, Result};
+
+use super::path::{
+    DocumentFile, document_file, missing_source, native_suffix, protected_project_files,
+    relative_key,
+};
+
+pub(in crate::commands) const LEGACY_MOVE_HINT: &str =
+    "Possible checkout move. Review `memhub doc repair-paths` before changing the stored document.";
+
+/// No filenames are guessed or searched by content. Consider only exact
+/// suffixes below a vanished directory, never below the current checkout.
+fn old_suffixes<'a>(root: &Path, old: &'a Path) -> impl Iterator<Item = (&'a Path, String)> {
+    old.ancestors().skip(1).filter_map(move |ancestor| {
+        if !ancestor.is_absolute()
+            || native_suffix(old, root).is_some()
+            || !fs::symlink_metadata(ancestor).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        {
+            return None;
+        }
+        Some((ancestor, relative_key(old.strip_prefix(ancestor).ok()?)?))
+    })
+}
+
+pub(super) fn blocked_add(conn: &Connection, root: &Path, target: &str) -> Result<Option<i64>> {
+    let mut stmt =
+        conn.prepare("SELECT id, path FROM documents WHERE project_id = 1 ORDER BY id")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(1)?;
+        let path = Path::new(&path);
+        if old_suffixes(root, path).any(|(_, suffix)| suffix == target) && missing_source(path) {
+            return Ok(Some(row.get(0)?));
+        }
+    }
+    Ok(None)
+}
+
+/// A same-suffix candidate is enough to withhold an archive suggestion,
+/// even if it isn't enough to infer a single root or authorize a repair.
+pub(in crate::commands) fn possible_move(
+    root: &Path,
+    old: &Path,
+    protected: &[FileIdentity],
+) -> bool {
+    let mut suffixes = old_suffixes(root, old).peekable();
+    if suffixes.peek().is_none() {
+        return false;
+    }
+    let extra;
+    let protected = if protected.is_empty() {
+        let Ok(ids) = protected_project_files(&ProjectPaths::for_repo_root(root)) else {
+            // Cannot rule out a relocation safely; don't suggest archive.
+            return true;
+        };
+        extra = ids;
+        &extra
+    } else {
+        protected
+    };
+    suffixes.any(|(_, key)| {
+        matches!(
+            document_file(root, Path::new(&key), protected),
+            DocumentFile::Readable {
+                ingest_key: true,
+                ..
+            }
+        )
+    })
+}
+
+struct Row {
+    id: i64,
+    path: String,
+    hash: String,
+    state: String,
+}
+
+#[derive(Serialize)]
+pub struct RepairChange {
+    pub id: i64,
+    pub from: String,
+    pub to: String,
+    pub file_changed: bool,
+}
+
+#[derive(Serialize)]
+pub struct RepairSkip {
+    pub id: i64,
+    pub from: String,
+    pub reason: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct RepairReport {
+    pub checkout: PathBuf,
+    pub previous_root: Option<PathBuf>,
+    pub inferred_roots: BTreeSet<PathBuf>,
+    pub changes: Vec<RepairChange>,
+    pub skipped: Vec<RepairSkip>,
+    pub confirmation: Option<String>,
+    pub applied: bool,
+}
+
+fn invalid(message: impl Into<String>) -> MemhubError {
+    MemhubError::InvalidInput(message.into())
+}
+
+pub fn repair_paths(
+    start: &Path,
+    previous_root: Option<&Path>,
+    confirm: Option<&str>,
+    actor: &str,
+) -> Result<RepairReport> {
+    let root = db::discover_paths(start)?.repo_root.canonicalize()?;
+    let paths = ProjectPaths::for_repo_root(&root);
+    let binding = LocalDatabaseBinding::read(&paths)?;
+    require_local_sidecars(&paths)?;
+    let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | if confirm.is_some() {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+    let mut conn = Connection::open_with_flags(&paths.db_path, flags)?;
+    binding.require_connection(&conn, &paths)?;
+    let tx = conn.transaction_with_behavior(if confirm.is_some() {
+        TransactionBehavior::Immediate
+    } else {
+        TransactionBehavior::Deferred
+    })?;
+    if db::ledger_schema(&tx)?.as_deref() != Some(db::latest_schema_version()) {
+        return Err(invalid(
+            "document repair requires the current database schema; run `memhub upgrade` first",
+        ));
+    }
+    // SQLite may have materialized sidecars while opening this snapshot.
+    let protected = protected_project_files(&paths)?;
+    let mut report = plan(&tx, root, previous_root, &protected, &binding.fingerprint)?;
+    if let Some(confirm) = confirm {
+        if report.confirmation.as_deref() != Some(confirm) {
+            return Err(invalid(
+                "document repair preview is missing or stale; preview again without --confirm",
+            ));
+        }
+        binding.require_connection(&tx, &paths)?;
+        require_local_sidecars(&paths)?;
+        for change in &report.changes {
+            tx.execute(
+                "UPDATE documents SET path = ?1 WHERE project_id = 1 AND id = ?2",
+                params![change.to, change.id],
+            )?;
+            db::log_write(
+                &tx,
+                actor,
+                "documents",
+                Some(change.id),
+                "update",
+                &format!("doc repair-paths: {} -> {}", change.from, change.to),
+            )?;
+        }
+        tx.commit()?;
+        report.applied = true;
+        report.confirmation = None;
+    }
+    Ok(report)
+}
+
+fn require_local_sidecars(paths: &ProjectPaths) -> Result<()> {
+    // Do not allow SQLite to open a sidecar redirected onto a different file.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path = paths.db_path.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = Path::new(&path);
+        match fs::symlink_metadata(path) {
+            Ok(meta)
+                if meta.is_file()
+                    && !is_link_or_reparse_point(&meta)
+                    && fs::canonicalize(path)? == path
+                    && file_info(path)?.links == 1 => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            _ => {
+                return Err(invalid(
+                    "document repair requires direct, unshared SQLite sidecars",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan(
+    conn: &Connection,
+    checkout: PathBuf,
+    explicit_root: Option<&Path>,
+    protected: &[FileIdentity],
+    database_binding: &str,
+) -> Result<RepairReport> {
+    let explicit_root = explicit_root
+        .map(|root| {
+            if !root.is_absolute()
+                || root
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(invalid(
+                    "--previous-root must be an absolute directory path without `..`",
+                ));
+            }
+            let root = match root.canonicalize() {
+                Ok(path) if path.is_dir() => path,
+                Ok(_) => return Err(invalid("--previous-root is not a directory")),
+                Err(err) if err.kind() == ErrorKind::NotFound => root.to_owned(),
+                Err(err) => return Err(err.into()),
+            };
+            if native_suffix(&checkout, &root).is_some() {
+                return Err(invalid(
+                    "--previous-root must not contain the current checkout",
+                ));
+            }
+            Ok(root)
+        })
+        .transpose()?;
+    let rows: Vec<Row> = conn.prepare(
+        "SELECT id, path, content_hash,
+                json_array(id, path, title, content_hash, byte_len, source, ingested_at, archived_at, archived_reason)
+         FROM documents WHERE project_id = 1 ORDER BY id"
+    )?.query_map([], |r| Ok(Row {
+        id: r.get(0)?, path: r.get(1)?, hash: r.get(2)?, state: r.get(3)?,
+    }))?.collect::<rusqlite::Result<_>>()?;
+    let mut observed = BTreeMap::new();
+    let mut inferred_roots = BTreeSet::new();
+    let mut claims = HashMap::<String, BTreeSet<i64>>::new();
+    if explicit_root.is_none() {
+        for row in &rows {
+            let path = Path::new(&row.path);
+            if !missing_source(path) {
+                continue;
+            }
+            for (root, key) in old_suffixes(&checkout, path) {
+                if let DocumentFile::Readable {
+                    hash,
+                    ingest_key: true,
+                    ..
+                } = observed
+                    .entry(key.clone())
+                    .or_insert_with(|| document_file(&checkout, Path::new(&key), protected))
+                {
+                    claims.entry(key).or_default().insert(row.id);
+                    // A same-suffix edit alone can't establish which root moved.
+                    if *hash == row.hash {
+                        inferred_roots.insert(root.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let previous_root = explicit_root
+        .clone()
+        .or_else(|| (inferred_roots.len() == 1).then(|| inferred_roots.first().unwrap().clone()));
+    let mut changes = Vec::new();
+    let mut skipped = Vec::new();
+    let mut evidence = Vec::new();
+    if let Some(root) = &previous_root {
+        let occupied: BTreeSet<_> = rows
+            .iter()
+            .filter_map(|row| {
+                let path = Path::new(&row.path);
+                relative_key(if path.is_absolute() {
+                    native_suffix(path, &checkout)?
+                } else {
+                    path
+                })
+            })
+            .collect();
+        for row in &rows {
+            let path = Path::new(&row.path);
+            let Some(suffix) = native_suffix(path, root) else {
+                continue;
+            };
+            let mut skip = |reason| {
+                skipped.push(RepairSkip {
+                    id: row.id,
+                    from: row.path.clone(),
+                    reason,
+                })
+            };
+            if native_suffix(path, &checkout).is_some() || !missing_source(path) {
+                skip("old path still exists or could not be verified missing");
+                continue;
+            }
+            let Some(key) = relative_key(suffix) else {
+                skip("old path does not have a safe portable suffix");
+                continue;
+            };
+            if occupied.contains(&key) || claims.get(&key).is_some_and(|rows| rows.len() > 1) {
+                skip("another document claims this checkout path");
+                continue;
+            }
+            let file = observed
+                .entry(key.clone())
+                .or_insert_with(|| document_file(&checkout, Path::new(&key), protected));
+            let DocumentFile::Readable {
+                hash,
+                ingest_key: true,
+                ..
+            } = &*file
+            else {
+                skip("checkout file is missing or is not a direct readable UTF-8 source");
+                continue;
+            };
+            evidence.push((&row.state, serde_json::to_value(&*file)?));
+            changes.push(RepairChange {
+                id: row.id,
+                from: row.path.clone(),
+                to: key,
+                file_changed: *hash != row.hash,
+            });
+        }
+    }
+    // Explicit spelling variants can map distinct SQL keys to the same
+    // suffix (for example DOS and extended DOS). Do not pick either row.
+    let mut destinations = BTreeMap::new();
+    for change in &changes {
+        *destinations.entry(change.to.clone()).or_insert(0) += 1;
+    }
+    changes.retain(|change| {
+        if destinations[&change.to] == 1 {
+            return true;
+        }
+        skipped.push(RepairSkip {
+            id: change.id,
+            from: change.from.clone(),
+            reason: "another document claims this checkout path",
+        });
+        false
+    });
+    let confirmation = (!changes.is_empty())
+        .then(|| {
+            serde_json::to_vec(&(
+                "doc-repair-paths-v1",
+                &checkout,
+                database_binding,
+                &previous_root,
+                explicit_root.is_some(),
+                &changes,
+                &evidence,
+            ))
+            .map(|bytes| sha256_hex(&bytes))
+        })
+        .transpose()?;
+    Ok(RepairReport {
+        checkout,
+        previous_root,
+        inferred_roots,
+        changes,
+        skipped,
+        confirmation,
+        applied: false,
+    })
+}

@@ -6,26 +6,26 @@ use super::{
 };
 use crate::fs_identity::{FileInfo, file_identity};
 
-pub(super) struct Binding {
-    pub(super) fingerprint: String,
+pub(in crate::commands) struct Binding {
+    pub(in crate::commands) fingerprint: String,
     database: FileInfo,
 }
 
 impl Binding {
-    pub(super) fn read(paths: &ProjectPaths) -> Result<Self> {
+    pub(in crate::commands) fn read(paths: &ProjectPaths) -> Result<Self> {
         let meta = fs::symlink_metadata(&paths.memhub_dir)?;
         if !meta.is_dir()
             || is_link_or_reparse_point(&meta)
             || fs::canonicalize(&paths.memhub_dir)? != paths.memhub_dir
         {
             return Err(invalid(
-                "wrap-up prune needs a direct .memhub directory at the project root",
+                "expected a direct .memhub directory at the project root",
             ));
         }
         let db_path = &paths.db_path;
         let meta = fs::symlink_metadata(db_path)?;
         if !meta.is_file() || is_link_or_reparse_point(&meta) {
-            return Err(invalid("wrap-up prune needs a direct project.sqlite"));
+            return Err(invalid("expected a direct project.sqlite"));
         }
         // POSIX releases this process's SQLite locks if *any* descriptor for
         // the same inode is closed. Never independently open the DB on Unix.
@@ -37,9 +37,7 @@ impl Binding {
             file_info_from_handle(&open_direct_file(db_path, &meta)?)?
         };
         if database.links != 1 || fs::canonicalize(db_path)? != *db_path {
-            return Err(invalid(
-                "wrap-up prune needs a direct, unshared project.sqlite",
-            ));
+            return Err(invalid("expected a direct, unshared project.sqlite"));
         }
         let fingerprint = sha256_hex(&serde_json::to_vec(&(
             paths.repo_root.as_os_str().as_encoded_bytes(),
@@ -75,8 +73,12 @@ impl Binding {
         }
     }
 
-    pub(super) fn require_connection(&self, conn: &Connection, paths: &ProjectPaths) -> Result<()> {
-        let changed = || invalid("wrap-up prune project or database changed; scan again");
+    pub(in crate::commands) fn require_connection(
+        &self,
+        conn: &Connection,
+        paths: &ProjectPaths,
+    ) -> Result<()> {
+        let changed = || invalid("local project or database changed; preview again");
         if Self::read(paths)?.fingerprint != self.fingerprint
             || !matches_database(conn, &self.database)?
         {
@@ -112,7 +114,7 @@ fn matches_database(conn: &Connection, _database: &FileInfo) -> Result<bool> {
             .is_some_and(|methods| methods.iVersion >= 2 && methods.xShmMap.is_some());
     if !posix {
         return Err(invalid(
-            "wrap-up prune cannot verify SQLite's open database without POSIX VFS locking",
+            "cannot verify SQLite's open database without POSIX VFS locking",
         ));
     }
     let mut moved = -1;
@@ -127,7 +129,7 @@ fn matches_database(conn: &Connection, _database: &FileInfo) -> Result<bool> {
     };
     if rc != ffi::SQLITE_OK || !matches!(moved, 0 | 1) {
         return Err(invalid(format!(
-            "wrap-up prune cannot verify SQLite's open database (HAS_MOVED: {rc})"
+            "cannot verify SQLite's open database (HAS_MOVED: {rc})"
         )));
     }
     Ok(moved == 0)
@@ -149,7 +151,7 @@ fn matches_database(conn: &Connection, database: &FileInfo) -> Result<bool> {
     };
     if rc != ffi::SQLITE_OK || handle.is_null() || handle as isize == -1 {
         return Err(invalid(format!(
-            "wrap-up prune cannot verify SQLite's open database (WIN32_GET_HANDLE: {rc})"
+            "cannot verify SQLite's open database (WIN32_GET_HANDLE: {rc})"
         )));
     }
     // SAFETY: SQLite owns the live handle; borrowing it does not close it.
@@ -162,7 +164,7 @@ fn matches_database(conn: &Connection, database: &FileInfo) -> Result<bool> {
 #[cfg(not(any(unix, windows)))]
 fn matches_database(_conn: &Connection, _database: &FileInfo) -> Result<bool> {
     Err(invalid(
-        "wrap-up prune cannot verify SQLite's open database on this platform",
+        "cannot verify SQLite's open database on this platform",
     ))
 }
 

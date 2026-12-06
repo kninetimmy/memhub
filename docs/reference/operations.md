@@ -1276,6 +1276,38 @@ direct write — a doc is a user-pointed artifact, not an agent claim) ·
 `/doc` (skill). Re-ingesting an unchanged file is a no-op; changed
 content replaces every chunk and refreshes embeddings/FTS.
 
+**Checkout-relative document sources.** Before, `doc add` and MCP `doc_add`
+used canonical absolute source paths as row keys, even inside the checkout.
+Now new repo-owned sources are stored relative to the checkout with `/`
+separators. Direct external sources and all machine-global docs still use
+absolute keys. `doc ls` and `doc show` report the stored key. `show`, `rm`,
+`archive` and `unarchive` accept an ID, stored key or matching filesystem path.
+`doc add` still interprets a relative argument from the caller's directory,
+not from the repo root. A reachable legacy absolute key still refreshes
+in place; ordinary ingestion does not rewrite it. CLI ingestion still
+accepts external files; all calls to MCP `doc_add` must satisfy its existing
+root/allowlist and deny-list checks. Those are MCP ingestion restrictions, not
+restrictions on every CLI doc action.
+
+`memhub doc repair-paths` previews path-only changes for missing legacy
+absolute sources, including archived rows. It infers a previous root only
+when exact same-suffix paths below a single vanished root match stored
+snapshot hashes. Use an absolute `--previous-root "<path>"` if you know
+the old root or inference cannot select one. Legacy keys and the supplied
+root must use this platform's native absolute path syntax. The preview
+shows the old path and proposed checkout-relative key, and marks edited files.
+Repeat the same command with `--confirm <token>` to apply the reviewed
+mapping; changes to the reviewed rows or destination files invalidate the
+token. Missing, redirected, unreadable and conflicting destinations are
+not relinked. Still-reachable old sources are left alone. The command
+updates `documents.path` and logs each relink; document metadata, archive
+state, hashes, chunk IDs and text, FTS entries and embeddings are untouched.
+Use normal re-ingest separately to refresh an edited file. Repair requires
+the current schema and a direct, unshared local database and sidecars; it
+does not migrate or automatically repair anything. `doctor` reports active
+checkout-relative and absolute sources, including unavailable paths and
+possible moves.
+
 Before document archiving, all ingested chunks could be searched and counted
 as available, and re-ingesting any known path followed the unchanged/changed
 rules above. Now only chunks of non-archived documents are eligible in both
@@ -1298,6 +1330,14 @@ to the drift check, not to ingestion. Re-ingest still refuses an archived
 path: to restore and re-ingest it, first run `memhub doc unarchive
 <id-or-path>` and make sure the file is readable. This restriction still
 applies to both CLI and MCP ingestion, not just the prune hint.
+
+Before checkout-relative paths, a missing absolute path could be offered for
+archive even if the source had moved with the repo; `doc add` at the new
+path could create a second row. Now an exact same-suffix candidate from a
+vanished directory can withhold that archive offer or block duplicate
+ingestion, even for edited files. That is a warning, not proof of a move:
+neither command relinks a row. Inspect `doc repair-paths` and confirm only
+if the old root and proposed destinations are correct.
 
 **Stale facts in review and wrap-up.** Before prune review, `memhub review
 stale` suggested `memhub fact verify` for facts past the horizon that
@@ -2507,7 +2547,7 @@ control characters are displayed as exact argv rather than a shell line.
 |---|---|---|
 | `stale_fact` | Non-superseded facts past the configured horizon (including never-verified and retired facts); verify hint only. | Same `[retrieval] fact_stale_after_days` horizon; retired and superseded facts are excluded. Verify by ID, update value through same-key `fact add` (its usual source, confidence, and verification behavior applies), or retire by ID. |
 | `idle_task` | Done tasks over 30 days old, with a `task list --status done` inspect hint. | Open or blocked tasks last updated more than 60 days ago. Keep with `task keep` to refresh the clock, or drop or mark done. Done and dropped tasks are not candidates. |
-| `out_of_date_document` | Changed or unreadable files, including archived rows, with a single re-ingest hint. The content check followed links to the destination. | Changed, missing or unreadable files for non-archived rows only. Re-ingest a changed file (keeping the title), archive a missing or unreadable one, or keep the item. Ingested documents can be external to the repo; drift checks the recorded source path, not a redirected target. |
+| `out_of_date_document` | Changed or unreadable files, including archived rows, with a single re-ingest hint. The content check followed links to the destination. Before path repair, even a missing legacy path with a likely relocated source could be offered for archive. | Changed, missing or unreadable files for non-archived rows only. Re-ingest a changed file (keeping the title), archive a missing or unreadable one, or keep the item. A possible checkout move withholds archive and points to path repair. Ingested documents can be external; drift checks the recorded source path, not a redirected target. |
 | `surplus_backups` | No backup candidates. `gc` separately reports/prunes rendered and legacy markdown backups under its own rules. | One item per backup directory over 20 eligible files, showing the surplus paths. Keep on any platform, or request explicit cleanup of that batch on supported Windows storage. |
 | Expired pending writes | All expired proposals, with a `review show` inspect hint. | Not prune candidates. Inspect with `memhub review list --status expired` or `memhub review show <id>`. Proposal expiry on maintained open still holds. |
 
@@ -2642,11 +2682,15 @@ without changing either record. The four model-free categories retain their
 own actions.
 Stored document matches remain reviewable when the recorded path is missing,
 unreadable, redirected, or stored under a relative or noncanonical path.
-Evidence never comes from a redirected destination. For the separate
-`out_of_date_document` category, re-ingest is offered only for a readable,
-direct UTF-8 file whose canonical absolute path is the exact existing row key
-`doc add` uses; a relative path would resolve against the caller's directory
-and could create or update a different row.
+Evidence never comes from a redirected destination. Before checkout-relative
+paths, the separate `out_of_date_document` category offered re-ingest only
+for a readable, direct UTF-8 file whose canonical absolute path was the exact
+existing `doc add` row key; a relative argument resolved against the caller's
+directory and could create or update a different row. Now the restriction to
+a direct UTF-8 source and exact row still applies to every re-ingest offer,
+including wrap-up. The row key can also be checkout-relative. The manual
+command uses the resolved absolute source so it targets the same file from
+any subdirectory; a noncanonical alias is still evidence only.
 
 These categories share the 25-item per-category cap, overflow counts and
 source-state dismissal identifiers. Both rows' stored state participates
