@@ -1,0 +1,548 @@
+//! Real CLI lookups with disposable homes; never read personal session folders.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use memhub::config::ProjectConfig;
+use rusqlite::Connection;
+use serde_json::Value;
+use tempfile::TempDir;
+
+struct Fixture {
+    temp: TempDir,
+    home: PathBuf,
+    repo: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join("checkout-before");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&repo).unwrap();
+        let fixture = Self { temp, home, repo };
+        fixture.ok(&["init"]);
+        let mut cfg = fixture.config();
+        cfg.retrieval.mode = memhub::config::RetrievalMode::Fts;
+        cfg.wrap_up.transcript_retention_days = 0;
+        cfg.metrics.retention_days = 0;
+        cfg.save(&fixture.config_path()).unwrap();
+        fixture
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_from(&self.repo, args)
+    }
+
+    fn run_from(&self, start: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_memhub"))
+            .current_dir(start)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("MEMHUB_LOG", "off")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> Vec<u8> {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_slice(&self.ok(args)).unwrap()
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.repo.join(".memhub/config.toml")
+    }
+
+    fn config(&self) -> ProjectConfig {
+        ProjectConfig::load(&self.config_path()).unwrap()
+    }
+
+    fn set_override(&self, dir: &Path) {
+        let mut cfg = self.config();
+        cfg.metrics.claude_transcripts_dir = dir.to_str().unwrap().to_string();
+        cfg.save(&self.config_path()).unwrap();
+    }
+
+    fn automatic_dir(&self) -> PathBuf {
+        self.automatic_dir_for(&self.repo)
+    }
+
+    fn automatic_dir_for(&self, checkout: &Path) -> PathBuf {
+        let root = checkout.canonicalize().unwrap();
+        let root = root.to_string_lossy();
+        let encoded = root
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&root)
+            .replace(['/', '\\', ':'], "-");
+        self.home.join(".claude/projects").join(encoded)
+    }
+
+    fn move_checkout(&mut self) {
+        let moved = self.temp.path().join("checkout-after");
+        fs::rename(&self.repo, &moved).unwrap();
+        self.repo = moved;
+    }
+
+    fn archive(&self, session: &str, dir: &Path) -> PathBuf {
+        let result = self.json(&[
+            "transcript",
+            "archive",
+            "--agent",
+            "claude",
+            "--session-id",
+            session,
+            "--yes",
+            "--json",
+        ]);
+        let report = &result["transcript_archive"];
+        assert_eq!(
+            Path::new(report["source_path"].as_str().unwrap()),
+            dir.join(format!("{session}.jsonl"))
+        );
+        let archive = PathBuf::from(report["archive_path"].as_str().unwrap());
+        assert_eq!(
+            zstd::decode_all(fs::File::open(&archive).unwrap()).unwrap(),
+            fs::read(dir.join(format!("{session}.jsonl"))).unwrap()
+        );
+        archive
+    }
+
+    fn missing_archive(&self, session: &str, dir: &Path) {
+        let out = self.run(&[
+            "transcript",
+            "archive",
+            "--agent",
+            "claude",
+            "--session-id",
+            session,
+            "--yes",
+        ]);
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("no Claude transcript found"), "{error}");
+        assert!(error.contains(dir.to_str().unwrap()), "{error}");
+    }
+
+    fn db(&self) -> Connection {
+        Connection::open(self.repo.join(".memhub/project.sqlite")).unwrap()
+    }
+
+    fn db_bytes(&self) -> Vec<u8> {
+        fs::read(self.repo.join(".memhub/project.sqlite")).unwrap()
+    }
+
+    fn historical_row(&self) -> String {
+        self.db()
+            .query_row(
+                "SELECT json_array(id, session_id, agent, source_path, archive_path,
+                source_bytes, archive_bytes, created_at)
+             FROM session_transcripts WHERE session_id = 'history'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn enable_metrics(&self) {
+        #[cfg(feature = "metrics")]
+        {
+            let before = self.config().metrics.claude_transcripts_dir;
+            let result = self.json(&["metrics", "enable", "--json"]);
+            assert_eq!(self.config().metrics.claude_transcripts_dir, before);
+            assert_eq!(result["claude_transcripts_dir"], before);
+            let detected = before.is_empty() && self.automatic_dir().is_dir();
+            assert_eq!(result["auto_detected"], detected);
+            if detected {
+                assert_eq!(
+                    Path::new(result["auto_detected_dir"].as_str().unwrap()),
+                    self.automatic_dir()
+                );
+            } else {
+                assert!(result["auto_detected_dir"].is_null());
+            }
+        }
+    }
+
+    fn assert_metrics(&self, expected: &[(&str, i64)]) {
+        #[cfg(feature = "metrics")]
+        {
+            let status = self.json(&["metrics", "status", "--json"]);
+            assert_eq!(status["stats"]["session_rows"], expected.len());
+            let configured = self.config().metrics.claude_transcripts_dir;
+            let resolved = if configured.is_empty() {
+                self.automatic_dir()
+            } else {
+                PathBuf::from(configured)
+            };
+            assert_eq!(
+                Path::new(status["resolved_claude_transcripts_dir"].as_str().unwrap()),
+                resolved
+            );
+            let doctor = self.json(&["doctor", "--json"]);
+            let health = doctor["doctor"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["id"] == "metrics_health")
+                .unwrap();
+            assert_eq!(
+                health["status"],
+                if resolved.is_dir() { "ok" } else { "warn" }
+            );
+            let db = self.db();
+            for (session, tokens) in expected {
+                let actual: (String, i64) = db
+                    .query_row(
+                        "SELECT agent, input_tokens FROM session_metrics WHERE session_id = ?1",
+                        [session],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(actual, ("claude-code".to_string(), *tokens));
+            }
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = expected;
+    }
+}
+
+pub(super) fn session(dir: &Path, id: &str, input: i64) -> Vec<u8> {
+    fs::create_dir_all(dir).unwrap();
+    let body = format!(
+        "{{\"type\":\"assistant\",\"timestamp\":\"2026-01-01T09:00:00Z\",\
+         \"sessionId\":\"{id}\",\"message\":{{\"usage\":{{\"input_tokens\":{input},\
+         \"output_tokens\":2}}}}}}\n"
+    )
+    .into_bytes();
+    fs::write(dir.join(format!("{id}.jsonl")), &body).unwrap();
+    body
+}
+
+#[cfg(windows)]
+#[test]
+fn transcript_reset_write_error_preserves_handwritten_config_and_database() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let mut f = Fixture::new();
+    f.set_override(&f.automatic_dir());
+    f.move_checkout();
+    let handwritten = fs::read_to_string(f.config_path()).unwrap()
+        + "\n# Keep this handwritten setting.\n[future]\nlabel = 'unchanged'\n";
+    fs::write(f.config_path(), &handwritten).unwrap();
+    let db_before = f.db_bytes();
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(f.config_path())
+        .unwrap();
+    let failed = f.run(&["transcript", "discover", "--yes", "--json"]);
+    assert!(!failed.status.success());
+    assert_eq!(fs::read_to_string(f.config_path()).unwrap(), handwritten);
+    assert_eq!(f.db_bytes(), db_before);
+    assert!(fs::read_dir(f.repo.join(".memhub")).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".memhub-tmp")
+    }));
+}
+
+#[test]
+fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_memory_root() {
+    let f = Fixture::new();
+    super::mcp_protocol::git(&f.repo, &["init"]);
+    super::mcp_protocol::git(&f.repo, &["add", ".gitignore"]);
+    super::mcp_protocol::git(
+        &f.repo,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@test.invalid",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    );
+    let worktree = f.repo.join("nested-worktree");
+    super::mcp_protocol::git(
+        &f.repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let subdir = worktree.join("src");
+    fs::create_dir(&subdir).unwrap();
+    assert!(!worktree.join(".memhub").exists());
+    let old = f.automatic_dir();
+    let new = f.automatic_dir_for(&worktree);
+    let history = session(&old, "primary-only", 99);
+    f.set_override(&old);
+    let before = fs::read(f.config_path()).unwrap();
+    let db_before = f.db_bytes();
+    let run = |args: &[&str]| {
+        let out = f.run_from(&subdir, args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let preview = run(&["transcript", "discover", "--json"]);
+    assert_eq!(
+        preview["transcript_discovery"]["configured_dir"].as_str(),
+        old.to_str()
+    );
+    assert_eq!(
+        preview["transcript_discovery"]["automatic_dir"].as_str(),
+        new.to_str()
+    );
+    assert_eq!(preview["transcript_discovery"]["can_use_automatic"], true);
+    assert_eq!(fs::read(f.config_path()).unwrap(), before);
+    assert_eq!(f.db_bytes(), db_before);
+    assert!(!new.exists());
+    assert_eq!(
+        run(&["transcript", "discover", "--yes", "--json"])["transcript_discovery"]["switched"],
+        true
+    );
+    #[cfg(feature = "metrics")]
+    {
+        let enabled = run(&["metrics", "enable", "--json"]);
+        assert_eq!(enabled["auto_detected"], false);
+        assert!(enabled["auto_detected_dir"].is_null());
+    }
+    let out = f.run_from(
+        &subdir,
+        &[
+            "transcript",
+            "archive",
+            "--agent",
+            "claude",
+            "--session-id",
+            "primary-only",
+            "--yes",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(new.to_str().unwrap()));
+    let body = session(&new, "worktree-only", 7);
+    let archived = run(&[
+        "transcript",
+        "archive",
+        "--agent",
+        "claude",
+        "--session-id",
+        "worktree-only",
+        "--yes",
+        "--json",
+    ]);
+    let report = &archived["transcript_archive"];
+    assert_eq!(
+        Path::new(report["source_path"].as_str().unwrap()),
+        new.join("worktree-only.jsonl")
+    );
+    let archive = Path::new(report["archive_path"].as_str().unwrap());
+    let expected_dir = f
+        .repo
+        .canonicalize()
+        .unwrap()
+        .join(".memhub")
+        .join("transcripts");
+    assert_eq!(
+        archive.canonicalize().unwrap().parent(),
+        Some(expected_dir.as_path())
+    );
+    assert_eq!(
+        zstd::decode_all(fs::File::open(archive).unwrap()).unwrap(),
+        body
+    );
+    #[cfg(feature = "metrics")]
+    {
+        let status = run(&["metrics", "status", "--json"]);
+        assert_eq!(status["stats"]["session_rows"], 1);
+        assert_eq!(
+            status["resolved_claude_transcripts_dir"].as_str(),
+            new.to_str()
+        );
+        let enabled = run(&["metrics", "enable", "--json"]);
+        assert_eq!(enabled["auto_detected"], true);
+        assert_eq!(
+            f.db()
+                .query_row(
+                    "SELECT session_id, input_tokens FROM session_metrics",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                )
+                .unwrap(),
+            ("worktree-only".to_string(), 7)
+        );
+    }
+    assert_eq!(fs::read(old.join("primary-only.jsonl")).unwrap(), history);
+    assert!(
+        !worktree.join(".memhub").exists(),
+        "storage stays in primary memory root"
+    );
+}
+
+#[test]
+fn transcript_session_scraper_automatic_follows_move_and_late_folder() {
+    let mut f = Fixture::new();
+    let old = f.automatic_dir();
+    let original = session(&old, "history", 10);
+    f.enable_metrics();
+    let archive = f.archive("history", &old);
+    let archive_name = archive.file_name().unwrap().to_owned();
+    let archived_bytes = fs::read(&archive).unwrap();
+    let row = f.historical_row();
+    f.assert_metrics(&[("history", 10)]);
+
+    f.move_checkout();
+    let new = f.automatic_dir();
+    assert_ne!(old, new);
+    assert!(old.is_dir());
+    assert!(!new.exists());
+    f.enable_metrics();
+    assert!(f.config().metrics.claude_transcripts_dir.is_empty());
+    let preview = f.json(&["transcript", "discover", "--json"]);
+    assert!(preview["transcript_discovery"]["configured_dir"].is_null());
+    assert_eq!(
+        preview["transcript_discovery"]["automatic_dir"].as_str(),
+        new.to_str()
+    );
+    session(&old, "old-only", 99);
+    f.missing_archive("old-only", &new);
+    f.assert_metrics(&[("history", 10)]);
+
+    session(&new, "future", 20);
+    f.archive("future", &new);
+    f.assert_metrics(&[("history", 10), ("future", 20)]);
+    assert!(f.config().metrics.claude_transcripts_dir.is_empty());
+    assert_eq!(f.historical_row(), row);
+    assert_eq!(fs::read(old.join("history.jsonl")).unwrap(), original);
+    assert_eq!(
+        fs::read(f.repo.join(".memhub/transcripts").join(archive_name)).unwrap(),
+        archived_bytes
+    );
+}
+
+#[test]
+fn transcript_session_scraper_conventional_reset_requires_confirmation_and_preserves_history() {
+    let mut f = Fixture::new();
+    let old = f.automatic_dir();
+    let original = session(&old, "history", 10);
+    f.set_override(&old);
+    f.enable_metrics();
+    let archive = f.archive("history", &old);
+    let archive_name = archive.file_name().unwrap().to_owned();
+    let archived_bytes = fs::read(archive).unwrap();
+    let row = f.historical_row();
+    let handwritten = fs::read_to_string(f.config_path()).unwrap().replace(
+        "[retrieval.scoring]",
+        "[retrieval.scoring]\n# Keep this read-only legacy field.\nstale_penalty = 0.37",
+    ) + "\n# Handwritten extension: keep its spacing, quotes and trailing comment.\n[future_settings]\nlabel  = 'claude_transcripts_dir' # not the override\n";
+    fs::write(f.config_path(), handwritten).unwrap();
+    f.move_checkout();
+    let new = f.automatic_dir();
+    assert!(old.is_dir());
+    assert!(!new.exists());
+
+    let config_before = fs::read(f.config_path()).unwrap();
+    let db_before = f.db_bytes();
+    session(&old, "old-only", 99);
+    let preview = f.json(&["transcript", "discover", "--json"]);
+    let report = &preview["transcript_discovery"];
+    assert_eq!(report["configured_dir"].as_str(), old.to_str());
+    assert_eq!(report["automatic_dir"].as_str(), new.to_str());
+    assert_eq!(report["can_use_automatic"], true);
+    assert_eq!(report["switched"], false);
+    let declined = String::from_utf8(f.ok(&["transcript", "discover"])).unwrap();
+    assert!(declined.contains(old.to_str().unwrap()));
+    assert!(declined.contains(new.to_str().unwrap()));
+    assert!(declined.contains("not created yet"));
+    assert!(declined.contains("Setting unchanged"));
+    assert!(declined.contains("memhub transcript discover --yes"));
+    assert_eq!(fs::read(f.config_path()).unwrap(), config_before);
+    assert_eq!(f.db_bytes(), db_before, "preview must not scrape or prune");
+
+    let confirmed = f.json(&["transcript", "discover", "--yes", "--json"]);
+    assert_eq!(confirmed["transcript_discovery"]["switched"], true);
+    assert!(f.config().metrics.claude_transcripts_dir.is_empty());
+    let before = std::str::from_utf8(&config_before).unwrap();
+    assert!(before.contains("stale_penalty = 0.37"));
+    let old_value = toml::Value::String(old.to_str().unwrap().to_string()).to_string();
+    let expected = before.replace(
+        &format!("claude_transcripts_dir = {old_value}"),
+        "claude_transcripts_dir = \"\"",
+    );
+    assert_ne!(expected, before);
+    assert_eq!(
+        fs::read_to_string(f.config_path()).unwrap(),
+        expected,
+        "only the Claude override value changes"
+    );
+    assert_eq!(f.db_bytes(), db_before, "switch must not open the DB");
+    assert!(!new.exists(), "switch must not create a guessed folder");
+    f.missing_archive("old-only", &new);
+    f.assert_metrics(&[("history", 10)]);
+    session(&new, "future", 20);
+    f.archive("future", &new);
+    f.assert_metrics(&[("history", 10), ("future", 20)]);
+    assert_eq!(f.historical_row(), row);
+    assert_eq!(fs::read(old.join("history.jsonl")).unwrap(), original);
+    assert!(old.join("old-only.jsonl").is_file());
+    assert_eq!(
+        fs::read(f.repo.join(".memhub/transcripts").join(archive_name)).unwrap(),
+        archived_bytes
+    );
+}
+
+#[test]
+fn transcript_session_scraper_custom_override_survives_move_even_when_missing() {
+    let mut f = Fixture::new();
+    let custom = f.temp.path().join("custom-sessions");
+    f.set_override(&custom);
+    session(&f.automatic_dir(), "selected", 99);
+    f.enable_metrics();
+    f.missing_archive("selected", &custom);
+    f.move_checkout();
+    session(&f.automatic_dir(), "selected", 999);
+    session(&f.automatic_dir(), "automatic-only", 999);
+    f.enable_metrics();
+    let config_before = fs::read(f.config_path()).unwrap();
+    let db_before = f.db_bytes();
+    let result = f.json(&["transcript", "discover", "--yes", "--json"]);
+    let report = &result["transcript_discovery"];
+    assert_eq!(report["configured_dir"].as_str(), custom.to_str());
+    assert_eq!(report["can_use_automatic"], false);
+    assert_eq!(report["switched"], false);
+    assert_eq!(fs::read(f.config_path()).unwrap(), config_before);
+    assert_eq!(f.db_bytes(), db_before);
+    f.missing_archive("selected", &custom);
+    f.assert_metrics(&[]);
+
+    session(&custom, "selected", 5);
+    f.archive("selected", &custom);
+    f.assert_metrics(&[("selected", 5)]);
+    assert_eq!(
+        f.config().metrics.claude_transcripts_dir,
+        custom.to_str().unwrap()
+    );
+}

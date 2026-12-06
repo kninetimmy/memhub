@@ -54,5 +54,7 @@ mod stats;
 mod status_health;
 #[path = "lifecycle/transcript_archive.rs"]
 mod transcript_archive;
+#[path = "lifecycle/transcript_discovery.rs"]
+mod transcript_discovery;
 #[path = "lifecycle/wrapup_policy.rs"]
 mod wrapup_policy;

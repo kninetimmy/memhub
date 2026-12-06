@@ -153,6 +153,34 @@ fn init_project_inner(
 /// See "Maintenance-on-open contract" in
 /// `docs/reference/operations.md` for the full rationale.
 pub fn open_project(start: &Path) -> Result<ProjectContext> {
+    open_project_with_claude_root(start, start)
+}
+
+#[cfg(feature = "metrics")]
+tokio::task_local! {
+    static BOUND_CLAUDE_CHECKOUT: (PathBuf, PathBuf);
+}
+
+/// Carry the binding through any maintained open in this MCP request only.
+#[cfg(feature = "metrics")]
+pub(crate) async fn with_bound_claude_checkout<T>(
+    memory_root: &Path,
+    code_root: &Path,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    BOUND_CLAUDE_CHECKOUT
+        .scope(
+            (memory_root.to_path_buf(), code_root.to_path_buf()),
+            request,
+        )
+        .await
+}
+
+/// Keep memory discovery/storage independent of the selected Claude checkout.
+pub(crate) fn open_project_with_claude_root(
+    start: &Path,
+    _claude_root: &Path,
+) -> Result<ProjectContext> {
     let paths = discover_paths(start)?;
 
     if !paths.db_path.exists() {
@@ -189,7 +217,20 @@ pub fn open_project(start: &Path) -> Result<ProjectContext> {
     // (decision 74 component B, task #29). Off by default; a no-op
     // unless the user opted in via `memhub metrics enable`.
     #[cfg(feature = "metrics")]
-    crate::metrics::session_scraper::scrape_if_enabled(&conn, &config.metrics, &paths.repo_root);
+    {
+        let bound_claude_root = BOUND_CLAUDE_CHECKOUT
+            .try_with(|(memory_root, code_root)| {
+                (memory_root == &paths.repo_root).then(|| code_root.clone())
+            })
+            .ok()
+            .flatten();
+        crate::metrics::session_scraper::scrape_with_claude_root(
+            &conn,
+            &config.metrics,
+            &paths.repo_root,
+            bound_claude_root.as_deref().unwrap_or(_claude_root),
+        );
+    }
 
     // Post-scrape upkeep (decision 74, task #30): attribute recall rows
     // to the freshly-updated session windows and prune past retention.

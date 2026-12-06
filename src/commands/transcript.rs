@@ -59,6 +59,8 @@ use crate::db::{self, log_write};
 use crate::transcript_files;
 use crate::{MemhubError, Result};
 
+pub mod discovery;
+
 /// Directory under `.memhub/` that holds compressed transcript archives.
 const ARCHIVE_DIRNAME: &str = "transcripts";
 /// `writes_log` actor for archive + prune events.
@@ -147,11 +149,29 @@ pub fn archive(
     session_id: &str,
     approved: bool,
 ) -> Result<ArchiveReport> {
-    archive_with_opencode_exporter(start, agent, session_id, approved, export_opencode_session)
+    archive_with_claude_root(start, start, agent, session_id, approved)
+}
+
+pub(crate) fn archive_with_claude_root(
+    start: &Path,
+    claude_root: &Path,
+    agent: Agent,
+    session_id: &str,
+    approved: bool,
+) -> Result<ArchiveReport> {
+    archive_with_opencode_exporter(
+        start,
+        claude_root,
+        agent,
+        session_id,
+        approved,
+        export_opencode_session,
+    )
 }
 
 fn archive_with_opencode_exporter<F>(
     start: &Path,
+    claude_root: &Path,
     agent: Agent,
     session_id: &str,
     approved: bool,
@@ -188,7 +208,7 @@ where
         // response, or mismatched session id therefore cannot leave an
         // archive or pointer row behind.
         let exported = export_opencode(&session_id)?;
-        let ctx = db::open_project(start)?;
+        let ctx = db::open_project_with_claude_root(start, claude_root)?;
         return archive_bytes_into(
             &ctx.conn,
             &ctx.paths.memhub_dir,
@@ -200,9 +220,9 @@ where
         );
     }
 
-    let ctx = db::open_project(start)?;
+    let ctx = db::open_project_with_claude_root(start, claude_root)?;
     let retention_days = ctx.config.wrap_up.transcript_retention_days;
-    let dir = resolve_transcript_dir(&ctx.config, &ctx.paths.repo_root, agent)?;
+    let dir = resolve_transcript_dir(&ctx.config, claude_root, agent)?;
     let source = resolve_source(agent, &dir, &session_id)?;
 
     // Belt-and-suspenders for every filesystem-backed agent (Claude and
@@ -416,23 +436,27 @@ fn assert_source_contained(dir: &Path, source: &Path) -> Result<()> {
 }
 
 /// Resolve the transcript directory for `agent`: the configured `[metrics]
-/// *_transcripts_dir` when set, else the same auto-detection
-/// `memhub metrics enable` performs. Errors (rather than silently doing
-/// nothing) when neither yields a directory.
+/// *_transcripts_dir` when set, else use-time automatic discovery.
+/// Claude's default is computable before the folder exists.
 fn resolve_transcript_dir(
     config: &ProjectConfig,
     repo_root: &Path,
     agent: Agent,
 ) -> Result<PathBuf> {
-    let (configured, detected, config_key) = match agent {
+    let (resolved, config_key) = match agent {
         Agent::Claude => (
-            config.metrics.claude_transcripts_dir.clone(),
-            transcript_files::detect_claude_transcripts_dir(repo_root),
+            transcript_files::resolve_claude_transcripts_dir(
+                &config.metrics.claude_transcripts_dir,
+                repo_root,
+            ),
             "claude",
         ),
         Agent::Codex => (
-            config.metrics.codex_transcripts_dir.clone(),
-            transcript_files::detect_codex_sessions_dir(),
+            if config.metrics.codex_transcripts_dir.is_empty() {
+                transcript_files::detect_codex_sessions_dir()
+            } else {
+                Some(PathBuf::from(&config.metrics.codex_transcripts_dir))
+            },
             "codex",
         ),
         Agent::OpenCode => {
@@ -443,10 +467,7 @@ fn resolve_transcript_dir(
         }
     };
 
-    if !configured.is_empty() {
-        return Ok(PathBuf::from(configured));
-    }
-    detected.ok_or_else(|| {
+    resolved.ok_or_else(|| {
         MemhubError::InvalidInput(format!(
             "cannot resolve the {} transcript directory: it is not set in \
              [metrics] {}_transcripts_dir and auto-detection found nothing. \
@@ -1023,6 +1044,7 @@ mod tests {
 
         let error = archive_with_opencode_exporter(
             temp.path(),
+            temp.path(),
             Agent::OpenCode,
             "ses_current",
             true,
@@ -1111,6 +1133,7 @@ mod tests {
 
         let error = archive_with_opencode_exporter(
             temp.path(),
+            temp.path(),
             Agent::OpenCode,
             "ses_safe&whoami",
             true,
@@ -1145,6 +1168,7 @@ mod tests {
         let body = opencode_export("ses_current", MARKER);
 
         let report = archive_with_opencode_exporter(
+            temp.path(),
             temp.path(),
             Agent::OpenCode,
             "ses_current",

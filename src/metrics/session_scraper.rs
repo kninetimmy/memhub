@@ -12,7 +12,7 @@
 //!
 //! ## Cadence
 //!
-//! `scrape_if_enabled` is called once from `db::open_project`, so it
+//! `scrape_with_claude_root` is called once from `db::open_project`, so it
 //! runs opportunistically on every `memhub` invocation — no daemon,
 //! no cron (decision 74). Repeated calls within one process (e.g. an
 //! eval sweep that recalls many times) are cheap: a session whose
@@ -76,15 +76,25 @@ const CODEX_SCRAPER_ACTOR: &str = "metrics:codex-scraper";
 /// against `session_meta.payload.cwd` before any rows are written
 /// (decision 77).
 pub fn scrape_if_enabled(conn: &Connection, cfg: &MetricsConfig, repo_root: &Path) {
+    scrape_with_claude_root(conn, cfg, repo_root, repo_root);
+}
+
+pub(crate) fn scrape_with_claude_root(
+    conn: &Connection,
+    cfg: &MetricsConfig,
+    repo_root: &Path,
+    claude_root: &Path,
+) {
     if !cfg.enabled || !cfg.session_accounting {
         return;
     }
 
-    if !cfg.claude_transcripts_dir.is_empty() {
-        let dir = Path::new(&cfg.claude_transcripts_dir);
-        if let Err(err) = scrape_claude_dir(conn, dir) {
-            log::warn!("session_metrics scrape of {} failed: {err}", dir.display());
-        }
+    if let Some(dir) = crate::transcript_files::resolve_claude_transcripts_dir(
+        &cfg.claude_transcripts_dir,
+        claude_root,
+    ) && let Err(err) = scrape_claude_dir(conn, &dir)
+    {
+        log::warn!("session_metrics scrape of {} failed: {err}", dir.display());
     }
 
     if !cfg.codex_transcripts_dir.is_empty() {

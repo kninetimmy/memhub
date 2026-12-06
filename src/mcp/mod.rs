@@ -625,8 +625,11 @@ impl MemhubServer {
 
     #[cfg(feature = "metrics")]
     async fn metrics_impl(&self) -> std::result::Result<Json<MetricsToolResponse>, McpError> {
-        let data =
-            commands::metrics::query_tool_data(self.project_root()?).map_err(map_tool_error)?;
+        let data = commands::metrics::query_tool_data_with_claude_root(
+            self.project_root()?,
+            self.binding.code_root(),
+        )
+        .map_err(map_tool_error)?;
         Ok(Json(MetricsToolResponse::from(data)))
     }
 
@@ -872,9 +875,14 @@ impl MemhubServer {
             }));
         }
 
-        let report =
-            commands::transcript::archive(self.project_root()?, agent, &params.session_id, true)
-                .map_err(map_tool_error)?;
+        let report = commands::transcript::archive_with_claude_root(
+            self.project_root()?,
+            self.binding.code_root(),
+            agent,
+            &params.session_id,
+            true,
+        )
+        .map_err(map_tool_error)?;
         Ok(Json(ArchiveTranscriptToolResponse::from(report)))
     }
 }
@@ -1215,9 +1223,19 @@ impl ServerHandler for MemhubServer {
                 }
             });
         }
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
-            .await
+        let call = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context));
+        #[cfg(feature = "metrics")]
+        if self.binding.memory_root() != self.binding.code_root() {
+            return crate::db::with_bound_claude_checkout(
+                self.binding.memory_root(),
+                self.binding.code_root(),
+                call,
+            )
+            .await;
+        }
+        call.await
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {

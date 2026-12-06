@@ -1170,9 +1170,23 @@ reports a leftover `viz` wrapper as an orphan without touching it, and the
 code is recoverable from git history (last present at commit `db4da80`).
 
 The retained feature behaves as follows when explicitly compiled in. Opt in
-per machine with `memhub metrics enable` — this
-auto-detects the Claude Code transcript directory and writes the resolved
-path into `.memhub/config.toml`. Disable with `memhub metrics disable`.
+per machine with `memhub metrics enable`. Before issue #493, enabling saved
+the inferred Claude Code transcript directory into `.memhub/config.toml`.
+Now an empty `[metrics] claude_transcripts_dir` means automatic discovery
+from the current checkout on every archive or optional metrics lookup;
+enabling does not save that inferred path. A nonempty setting takes precedence,
+even if its folder is missing. Disable with `memhub metrics disable`.
+
+After a checkout move, `memhub transcript discover` shows the configured
+Claude folder and the current checkout default, even before Claude creates
+the new folder. For a different conventional `.claude/projects/<encoded-root>`
+setting it offers a confirmed return to automatic discovery. Decline (or
+omit approval on a non-interactive terminal) to preserve the setting; use
+`memhub transcript discover --yes` to confirm, or `--json` for a preview.
+Custom folders are preserved. This config-only switch affects future lookup:
+it never moves, imports, archives, deletes or edits historical sessions or
+archive records. The new folder is picked up when it later appears. Codex
+directory detection and OpenCode's archive-only API are unchanged.
 
 Two independent sub-switches under `[metrics]`:
 - `recall_proxy = true` (component A) — logs one row to `recall_metrics`

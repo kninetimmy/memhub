@@ -14,13 +14,47 @@ pub(crate) fn detect_codex_sessions_dir() -> Option<PathBuf> {
     candidate.is_dir().then_some(candidate)
 }
 
-pub(crate) fn detect_claude_transcripts_dir(repo_root: &Path) -> Option<PathBuf> {
+/// Compute the current checkout's conventional folder even before Claude creates it.
+pub(crate) fn default_claude_transcripts_dir(start: &Path) -> Option<PathBuf> {
     let home = crate::db::home_dir().ok()?;
-    let abs = repo_root.canonicalize().ok()?;
-    let candidate = home
-        .join(".claude/projects")
-        .join(encode_claude_project_dir(&abs));
-    candidate.is_dir().then_some(candidate)
+    let start = start.canonicalize().ok()?;
+    // A nested Git worktree may share ancestor memory without sharing Claude sessions.
+    let root = start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+        .or_else(|| crate::db::discover_paths(&start).ok().map(|p| p.repo_root))
+        .unwrap_or(start);
+    Some(
+        home.join(".claude/projects")
+            .join(encode_claude_project_dir(&root)),
+    )
+}
+
+pub(crate) fn resolve_claude_transcripts_dir(
+    configured: &str,
+    repo_root: &Path,
+) -> Option<PathBuf> {
+    if configured.is_empty() {
+        default_claude_transcripts_dir(repo_root)
+    } else {
+        Some(PathBuf::from(configured))
+    }
+}
+
+/// Legacy inferred paths have an encoded absolute checkout name under .claude/projects.
+pub(crate) fn is_conventional_claude_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let encoded_absolute = name.starts_with('-')
+        || name.starts_with("UNC-")
+        || (name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && name.get(1..3) == Some("--"));
+    encoded_absolute
+        && path
+            .parent()
+            .is_some_and(|parent| parent.ends_with(".claude/projects"))
 }
 
 pub(crate) fn encode_claude_project_dir(abs: &Path) -> String {
@@ -91,6 +125,22 @@ fn read_subdirs(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conventional_transcript_folders_are_recognized_without_existing() {
+        for name in ["-workspace-old", "Q--workspace-old", "UNC-server-share-old"] {
+            assert!(is_conventional_claude_dir(
+                &Path::new(".claude/projects").join(name)
+            ));
+        }
+        for path in [
+            ".claude/projects/custom",
+            "custom/-workspace-old",
+            ".claude/projects/-workspace-old/nested",
+        ] {
+            assert!(!is_conventional_claude_dir(Path::new(path)));
+        }
+    }
 
     #[test]
     fn claude_project_dir_encoding_matches_agent_layouts() {
