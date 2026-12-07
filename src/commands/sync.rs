@@ -1419,8 +1419,7 @@ pub fn adopt(start: &Path, remote: &Path, force: bool) -> Result<AdoptSummary> {
         |row| row.get(0),
     )?;
     let memhub_dir = ctx.paths.memhub_dir.clone();
-    let db_path = ctx.paths.db_path.clone();
-    let repo_root = ctx.paths.repo_root.clone();
+    let paths = ctx.paths.clone();
 
     // ── Manifest-only hard refusals (independent of `force`, evaluated
     //    before any local file is touched) ───────────────────────────
@@ -1491,14 +1490,14 @@ pub fn adopt(start: &Path, remote: &Path, force: bool) -> Result<AdoptSummary> {
     // copy while that lock excludes competing writers, and the same online
     // backup session performs the replacement. The live DB/-wal/-shm files
     // are never deleted or renamed.
-    let restore_result = restore_into_live_db(&incoming, &db_path, &ctx.conn, &backup_path);
+    let restore_result = restore_into_live_db(&incoming, &paths.db_path, &ctx.conn, &backup_path);
     drop(ctx);
     // The stage is transient either way.
     let _ = fs::remove_file(&incoming);
     restore_result?;
 
-    // Reopen: `open_project` migrates forward if the snapshot was older.
-    let ctx = db::open_project(&repo_root)?;
+    // Migrate the restored store in place, keeping the invoking checkout for Claude metrics.
+    let ctx = db::open_project_at_paths(paths, start)?;
     let new_schema: String = ctx.conn.query_row(
         "SELECT schema_version FROM projects WHERE id = 1",
         [],

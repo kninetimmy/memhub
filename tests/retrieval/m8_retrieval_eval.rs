@@ -5,6 +5,7 @@
 //! reporting, kind=empty success, and `--golden` path overrides.
 
 use std::path::PathBuf;
+use std::process::Command;
 
 use memhub::commands::eval::{DEFAULT_GOLDEN_PATH, EvalOptions, GoldenKind, run_retrieval};
 use memhub::commands::{decision, fact, init, task};
@@ -125,6 +126,37 @@ fn run_retrieval_returns_full_recall_on_seeded_db() {
 fn golden_variants_are_sent_and_no_variants_turns_them_off() {
     let temp = tempdir().expect("tempdir");
     seed_demo_project(temp.path());
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init"]);
+    let example = ".memhub/config.example.toml";
+    std::fs::copy(
+        temp.path().join(".memhub/config.toml"),
+        temp.path().join(example),
+    )
+    .expect("write checkout example");
+    git(&["add", "-f", example]);
+    git(&[
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@test.invalid",
+        "commit",
+        "-m",
+        "fixture",
+    ]);
+    git(&["worktree", "add", "--detach", "checkout", "HEAD"]);
+    let checkout = temp.path().join("checkout");
     // The main query shares no token with the target row; only the variant does.
     let golden = write_golden(
         temp.path(),
@@ -144,7 +176,7 @@ fn golden_variants_are_sent_and_no_variants_turns_them_off() {
     );
     let run = |no_variants| {
         run_retrieval(
-            temp.path(),
+            &checkout,
             EvalOptions {
                 golden_path: golden.clone(),
                 k: 3,

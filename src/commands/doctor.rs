@@ -151,7 +151,7 @@ fn run_with_home(start: &Path, strict: bool, home: Option<PathBuf>) -> Result<Do
     // Retrieval / Metrics (X4).
     checks.push(check_retrieval_mode(&ctx.config));
     checks.push(check_embeddings_freshness(start, &ctx.config));
-    checks.push(check_metrics_health(&ctx.conn, &ctx.config));
+    checks.push(check_metrics_health(&ctx, start));
 
     // Integrations (P1 report-only, P4).
     checks.push(check_mcp_claude(&ctx.paths.repo_root, home.as_deref()));
@@ -1058,8 +1058,8 @@ pub(crate) fn check_embeddings_freshness(start: &Path, config: &ProjectConfig) -
 }
 
 #[cfg(feature = "metrics")]
-pub(crate) fn check_metrics_health(conn: &Connection, config: &ProjectConfig) -> Check {
-    let cfg = &config.metrics;
+pub(crate) fn check_metrics_health(ctx: &db::ProjectContext, start: &Path) -> Check {
+    let cfg = &ctx.config.metrics;
     if !cfg.enabled || !cfg.session_accounting {
         return Check::new(
             "metrics_health",
@@ -1070,17 +1070,25 @@ pub(crate) fn check_metrics_health(conn: &Connection, config: &ProjectConfig) ->
     }
 
     let mut problems = Vec::new();
-    let claude_set = !cfg.claude_transcripts_dir.is_empty();
-    let codex_set = !cfg.codex_transcripts_dir.is_empty();
-    if !claude_set && !codex_set {
+    let claude_dir = crate::transcript_files::resolve_claude_transcripts_dir(
+        &cfg.claude_transcripts_dir,
+        start,
+        &ctx.paths.repo_root,
+    )
+    .ok();
+    let codex_dir =
+        (!cfg.codex_transcripts_dir.is_empty()).then(|| Path::new(&cfg.codex_transcripts_dir));
+    if claude_dir.is_none() && codex_dir.is_none() {
         problems.push("no transcripts dir resolved for any agent".to_string());
     }
-    for (label, dir) in [
-        ("claude", &cfg.claude_transcripts_dir),
-        ("codex", &cfg.codex_transcripts_dir),
-    ] {
-        if !dir.is_empty() && !Path::new(dir).exists() {
-            problems.push(format!("{label} transcripts dir missing: {dir}"));
+    for (label, dir) in [("claude", claude_dir.as_deref()), ("codex", codex_dir)] {
+        if let Some(dir) = dir
+            && !dir.exists()
+        {
+            problems.push(format!(
+                "{label} transcripts dir missing: {}",
+                dir.display()
+            ));
         }
     }
 
@@ -1093,7 +1101,8 @@ pub(crate) fn check_metrics_health(conn: &Connection, config: &ProjectConfig) ->
         );
     }
 
-    let last_scrape: Option<String> = conn
+    let last_scrape: Option<String> = ctx
+        .conn
         .query_row("SELECT MAX(ended_at) FROM session_metrics", [], |r| {
             r.get(0)
         })
@@ -1115,7 +1124,7 @@ pub(crate) fn check_metrics_health(conn: &Connection, config: &ProjectConfig) ->
 }
 
 #[cfg(not(feature = "metrics"))]
-pub(crate) fn check_metrics_health(_conn: &Connection, _config: &ProjectConfig) -> Check {
+pub(crate) fn check_metrics_health(_ctx: &db::ProjectContext, _start: &Path) -> Check {
     Check::new(
         "metrics_health",
         Group::RetrievalMetrics,
@@ -2723,7 +2732,7 @@ transcript_retention_days = 99999999
     fn metrics_health_skipped_when_disabled() {
         let temp = healthy_repo();
         let ctx = db::open_project(temp.path()).expect("open");
-        let check = check_metrics_health(&ctx.conn, &ctx.config);
+        let check = check_metrics_health(&ctx, &ctx.paths.repo_root);
         assert_eq!(check.status, Status::Skipped);
     }
 
@@ -2740,7 +2749,7 @@ transcript_retention_days = 99999999
         cfg.save(&ctx.paths.config_path).expect("save config");
 
         let ctx = db::open_project(temp.path()).expect("reopen");
-        let check = check_metrics_health(&ctx.conn, &ctx.config);
+        let check = check_metrics_health(&ctx, &ctx.paths.repo_root);
         assert_eq!(check.status, Status::Warn);
     }
 

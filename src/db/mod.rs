@@ -153,8 +153,40 @@ fn init_project_inner(
 /// See "Maintenance-on-open contract" in
 /// `docs/reference/operations.md` for the full rationale.
 pub fn open_project(start: &Path) -> Result<ProjectContext> {
-    let paths = discover_paths(start)?;
+    open_project_with_claude_root(start, start)
+}
 
+tokio::task_local! {
+    static BOUND_PROJECT_ROOTS: (PathBuf, PathBuf);
+}
+
+/// Carry the pinned memory and code roots through opens in this MCP request only.
+pub(crate) async fn with_bound_project_roots<T>(
+    memory_root: &Path,
+    code_root: &Path,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    BOUND_PROJECT_ROOTS
+        .scope(
+            (memory_root.to_path_buf(), code_root.to_path_buf()),
+            request,
+        )
+        .await
+}
+
+/// Keep memory discovery/storage independent of the selected Claude checkout.
+pub(crate) fn open_project_with_claude_root(
+    start: &Path,
+    claude_root: &Path,
+) -> Result<ProjectContext> {
+    open_project_at_paths(discover_project_paths(start)?, claude_root)
+}
+
+/// Reopen a selected memory store without rediscovering it from the checkout.
+pub(crate) fn open_project_at_paths(
+    paths: ProjectPaths,
+    _claude_root: &Path,
+) -> Result<ProjectContext> {
     if !paths.db_path.exists() {
         return Err(MemhubError::MissingDatabase {
             memhub_dir: paths.memhub_dir.clone(),
@@ -189,7 +221,20 @@ pub fn open_project(start: &Path) -> Result<ProjectContext> {
     // (decision 74 component B, task #29). Off by default; a no-op
     // unless the user opted in via `memhub metrics enable`.
     #[cfg(feature = "metrics")]
-    crate::metrics::session_scraper::scrape_if_enabled(&conn, &config.metrics, &paths.repo_root);
+    {
+        let bound_claude_root = BOUND_PROJECT_ROOTS
+            .try_with(|(memory_root, code_root)| {
+                (memory_root == &paths.repo_root).then(|| code_root.clone())
+            })
+            .ok()
+            .flatten();
+        crate::metrics::session_scraper::scrape_with_claude_root(
+            &conn,
+            &config.metrics,
+            &paths.repo_root,
+            bound_claude_root.as_deref().unwrap_or(_claude_root),
+        );
+    }
 
     // Post-scrape upkeep (decision 74, task #30): attribute recall rows
     // to the freshly-updated session windows and prune past retention.
@@ -565,7 +610,35 @@ pub fn global_schema_mismatch(ctx: &ProjectContext) -> Option<String> {
     ))
 }
 
+/// Find the nearest metadata directory, including checkout-local code caches.
 pub fn discover_paths(start: &Path) -> Result<ProjectPaths> {
+    discover_paths_with_metadata(start).map(|(paths, _)| paths)
+}
+
+pub(crate) fn discover_project_paths(start: &Path) -> Result<ProjectPaths> {
+    if BOUND_PROJECT_ROOTS
+        .try_with(|(memory_root, _)| memory_root == start)
+        .unwrap_or(false)
+    {
+        return Ok(ProjectPaths::for_repo_root(start));
+    }
+    let (paths, metadata) = discover_paths_with_metadata(start)?;
+    if is_checkout_metadata_only(&paths, &metadata)?
+        && let Some(ancestor) = paths.repo_root.parent()
+        && let Ok(parent) = discover_paths(ancestor)
+        && parent.db_path.is_file()
+        && crate::git_checkout::can_share_worktree_memory(
+            start,
+            &paths.repo_root,
+            &parent.repo_root,
+        )
+    {
+        return Ok(parent);
+    }
+    Ok(paths)
+}
+
+fn discover_paths_with_metadata(start: &Path) -> Result<(ProjectPaths, fs::Metadata)> {
     // The machine-global store lives at `~/.memhub` and shares the
     // `.memhub` dirname with per-repo stores. Without this guard,
     // discovery walking up from a cwd that is *not* inside any repo
@@ -579,17 +652,53 @@ pub fn discover_paths(start: &Path) -> Result<ProjectPaths> {
 
     for candidate in start.ancestors() {
         let paths = ProjectPaths::for_repo_root(candidate);
-        if paths.memhub_dir.exists() {
-            if is_global_only_store(&paths, global_memhub_dir.as_deref()) {
-                continue;
-            }
-            return Ok(paths);
+        let metadata = match fs::symlink_metadata(&paths.memhub_dir) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if is_global_only_store(&paths, global_memhub_dir.as_deref()) {
+            continue;
         }
+        return Ok((paths, metadata));
     }
 
     Err(MemhubError::NotInitialized {
         start: start.to_path_buf(),
     })
+}
+
+/// A checkout can have a tracked sample and an independent code cache without
+/// having its own memory store. Any other entry could be local recovery state.
+fn is_checkout_metadata_only(paths: &ProjectPaths, metadata: &fs::Metadata) -> Result<bool> {
+    use crate::fs_identity::is_link_or_reparse_point;
+
+    if !metadata.is_dir()
+        || is_link_or_reparse_point(metadata)
+        || paths.db_path.try_exists()?
+        || paths.config_path.try_exists()?
+    {
+        return Ok(false);
+    }
+    let mut found_checkout_metadata = false;
+    for entry in fs::read_dir(&paths.memhub_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let index_suffix = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(crate::code_index::CODE_INDEX_DB_FILENAME));
+        if name != CONFIG_EXAMPLE_FILENAME
+            && !matches!(index_suffix, Some("" | "-wal" | "-shm" | "-journal"))
+        {
+            return Ok(false);
+        }
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() || is_link_or_reparse_point(&metadata) {
+            return Ok(false);
+        }
+        found_checkout_metadata = true;
+    }
+    Ok(found_checkout_metadata)
 }
 
 /// True iff `paths` points at the machine-global store directory and
@@ -697,6 +806,32 @@ mod tests {
                 fs::remove_file(tmp).expect("remove completed temp")
             }))
         });
+    }
+
+    #[test]
+    fn bound_transcript_memory_does_not_rediscover_an_ancestor() {
+        let temp = tempdir().unwrap();
+        let parent_metadata = temp.path().join(MEMHUB_DIR);
+        fs::create_dir(&parent_metadata).unwrap();
+        fs::write(parent_metadata.join(CONFIG_FILENAME), "").unwrap();
+        let bound = temp.path().join("worktree");
+        let paths = ProjectPaths::for_repo_root(&bound);
+        fs::create_dir(&bound).unwrap();
+        assert_eq!(
+            discover_project_paths(&bound).unwrap().repo_root,
+            temp.path()
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(with_bound_project_roots(&bound, &bound, async {
+            open_project(&bound)
+        }));
+        assert!(matches!(
+            result,
+            Err(MemhubError::MissingDatabase { db_path, .. }) if db_path == paths.db_path
+        ));
     }
 
     #[test]

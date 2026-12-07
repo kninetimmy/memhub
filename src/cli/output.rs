@@ -904,11 +904,10 @@ pub(crate) fn print_metrics_status_human(s: &commands::metrics::MetricsStatus) {
             format!("{} days", s.config.retention_days)
         }
     );
-    let transcripts = if s.config.claude_transcripts_dir.is_empty() {
-        "(not set)".to_string()
-    } else {
-        s.config.claude_transcripts_dir.clone()
-    };
+    let transcripts = s
+        .resolved_claude_transcripts_dir
+        .as_deref()
+        .unwrap_or("(unresolved)");
     println!("  claude transcripts: {transcripts}");
     println!();
     println!(
@@ -1002,6 +1001,7 @@ pub(crate) fn metrics_status_to_json(s: &commands::metrics::MetricsStatus) -> se
             "claude_transcripts_dir": s.config.claude_transcripts_dir,
             "codex_transcripts_dir": s.config.codex_transcripts_dir,
         },
+        "resolved_claude_transcripts_dir": s.resolved_claude_transcripts_dir,
         "stats": {
             "recall_rows": s.recall_rows,
             "attributed_rows": s.attributed_rows,

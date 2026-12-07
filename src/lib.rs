@@ -7,6 +7,7 @@ pub mod db;
 pub mod errors;
 pub mod export;
 mod fs_identity;
+mod git_checkout;
 pub mod logging;
 pub mod managed_block;
 pub mod mcp;

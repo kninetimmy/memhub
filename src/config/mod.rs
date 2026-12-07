@@ -441,9 +441,10 @@ fn default_test_path_penalty() -> f64 {
 /// users opt in per machine via `memhub metrics enable`. Component A
 /// (recall_proxy) is local arithmetic over recall responses; component
 /// B (session_accounting) scrapes agent transcript JSONL for real
-/// input/output/cache token totals. Transcript dirs are auto-resolved
-/// on first enable and written back to the local config; an empty
-/// string means "not yet resolved".
+/// input/output/cache token totals. Before issue #493, first enable saved
+/// the inferred Claude folder. Now an empty Claude setting means automatic
+/// lookup from the current checkout on each use; nonempty overrides win.
+/// Codex's directory is still detected and saved on first enable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsConfig {
     #[serde(default = "default_metrics_enabled")]

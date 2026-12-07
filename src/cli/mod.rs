@@ -5,6 +5,7 @@ use std::process;
 
 mod args;
 mod output;
+mod transcript;
 
 #[cfg(feature = "metrics")]
 pub use args::MetricsCommand;
@@ -1717,11 +1718,12 @@ pub fn run(cli: Cli) -> Result<()> {
                 } else {
                     println!("Metrics enabled.");
                     if let Some(dir) = &r.auto_detected_dir {
-                        println!("Claude transcripts dir auto-detected: {dir}");
+                        println!("Claude transcripts dir (automatic, not saved): {dir}");
                     } else if r.config.claude_transcripts_dir.is_empty() {
                         println!(
-                            "Note: claude_transcripts_dir not detected. Set manually in \
-                             .memhub/config.toml under [metrics] if session accounting is desired."
+                            "Claude transcript folder not found yet. Metrics will check again \
+                             automatically. Set [metrics] claude_transcripts_dir only to use a \
+                             custom folder."
                         );
                     } else {
                         println!(
@@ -2476,6 +2478,9 @@ pub fn run(cli: Cli) -> Result<()> {
                 print_wrapup_policy_human(&report);
             }
         }
+        TopLevelCommand::Transcript {
+            command: TranscriptCommand::Discover { yes, json },
+        } => transcript::discover(&cwd, yes, json)?,
         TopLevelCommand::Transcript {
             command:
                 TranscriptCommand::Archive {
