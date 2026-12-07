@@ -1177,6 +1177,13 @@ from the current checkout on every archive or optional metrics lookup;
 enabling does not save that inferred path. A nonempty setting takes precedence,
 even if its folder is missing. Disable with `memhub metrics disable`.
 
+When a nested checkout shares ancestor memory, its local `.memhub` can
+contain the tracked config example and disposable code index without
+shadowing the ancestor store. A local live config or recovery files still
+prevent fallback. Archive records and config stay with the memory store.
+After CLI `sync adopt`, reopening the restored store for maintenance also
+uses the invoking checkout for automatic Claude lookup.
+
 Claude Code replaces every non-ASCII-alphanumeric character in the checkout
 path with a dash: `/repo/.claude/worktrees/topic_fix` becomes
 `-repo--claude-worktrees-topic-fix`. For names over 200 characters, Memhub
@@ -1187,10 +1194,11 @@ set the exact folder as an explicit override; Memhub does not scan by prefix.
 After a checkout move, `memhub transcript discover` shows the configured
 Claude folder and the current checkout default, even before Claude creates
 the new folder. For a different conventional `.claude/projects/<encoded-root>`
-setting it offers a confirmed return to automatic discovery. Decline (or
+setting it offers a confirmed return to automatic discovery. Eligibility
+is based on the path shape, not on how the setting was created. Decline (or
 omit approval on a non-interactive terminal) to preserve the setting; use
 `memhub transcript discover --yes` to confirm, or `--json` for a preview.
-Custom folders are preserved. This config-only switch affects future lookup:
+Other custom folders are preserved. The switch affects future lookup only:
 it never moves, imports, archives, deletes or edits historical sessions or
 archive records. The new folder is picked up when it later appears. Codex
 directory detection and OpenCode's archive-only API are unchanged.

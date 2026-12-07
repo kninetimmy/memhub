@@ -23,7 +23,11 @@ pub(crate) fn default_claude_transcripts_dir(start: &Path) -> Option<PathBuf> {
         .ancestors()
         .find(|dir| dir.join(".git").exists())
         .map(Path::to_path_buf)
-        .or_else(|| crate::db::discover_paths(&start).ok().map(|p| p.repo_root))
+        .or_else(|| {
+            crate::db::discover_project_paths(&start)
+                .ok()
+                .map(|p| p.repo_root)
+        })
         .unwrap_or(start);
     Some(
         home.join(".claude/projects")

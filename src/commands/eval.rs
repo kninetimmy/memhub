@@ -260,7 +260,7 @@ pub fn run_retrieval(start: &Path, opts: EvalOptions) -> Result<EvalSummary> {
     let mode = resolved_mode.unwrap_or(RetrievalMode::Fts);
     // Mirrors `ResolvedOptions::from` in retrieval::recall. Read only after
     // the recall calls above, which create a missing config on open.
-    let cfg = ProjectConfig::load(&db::discover_paths(start)?.config_path)?.retrieval;
+    let cfg = ProjectConfig::load(&db::discover_project_paths(start)?.config_path)?.retrieval;
     let settings = RunSettings {
         mode,
         reranker: mode == RetrievalMode::Hybrid && opts.use_reranker.unwrap_or(cfg.use_reranker),

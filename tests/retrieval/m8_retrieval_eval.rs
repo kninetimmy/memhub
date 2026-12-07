@@ -125,6 +125,10 @@ fn run_retrieval_returns_full_recall_on_seeded_db() {
 fn golden_variants_are_sent_and_no_variants_turns_them_off() {
     let temp = tempdir().expect("tempdir");
     seed_demo_project(temp.path());
+    let checkout = temp.path().join("checkout");
+    let metadata = checkout.join(".memhub");
+    std::fs::create_dir_all(&metadata).expect("create checkout metadata");
+    std::fs::write(metadata.join("config.example.toml"), "").expect("write checkout example");
     // The main query shares no token with the target row; only the variant does.
     let golden = write_golden(
         temp.path(),
@@ -144,7 +148,7 @@ fn golden_variants_are_sent_and_no_variants_turns_them_off() {
     );
     let run = |no_variants| {
         run_retrieval(
-            temp.path(),
+            &checkout,
             EvalOptions {
                 golden_path: golden.clone(),
                 k: 3,

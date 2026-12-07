@@ -86,6 +86,50 @@ impl Fixture {
         self.repo = moved;
     }
 
+    fn nested_checkout(&self) -> PathBuf {
+        use super::mcp_protocol::git;
+
+        git(&self.repo, &["init"]);
+        let example = ".memhub/config.example.toml";
+        fs::copy(self.config_path(), self.repo.join(example)).unwrap();
+        git(&self.repo, &["add", ".gitignore"]);
+        git(&self.repo, &["add", "-f", example]);
+        git(
+            &self.repo,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@test.invalid",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        );
+        let worktree = self.repo.join(".claude/worktrees/topic_fix");
+        git(
+            &self.repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let subdir = worktree.join("src");
+        fs::create_dir(&subdir).unwrap();
+        subdir
+    }
+
+    fn worktree_automatic_dir(&self) -> PathBuf {
+        claude_fixture_dir(
+            &self.home,
+            self.temp.path(),
+            "-checkout-before--claude-worktrees-topic-fix",
+        )
+    }
+
     fn archive(&self, session: &str, dir: &Path) -> PathBuf {
         let result = self.json(&[
             "transcript",
@@ -269,40 +313,11 @@ fn transcript_reset_write_error_preserves_handwritten_config_and_database() {
 #[test]
 fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_memory_root() {
     let f = Fixture::new();
-    super::mcp_protocol::git(&f.repo, &["init"]);
-    super::mcp_protocol::git(&f.repo, &["add", ".gitignore"]);
-    super::mcp_protocol::git(
-        &f.repo,
-        &[
-            "-c",
-            "user.name=fixture",
-            "-c",
-            "user.email=fixture@test.invalid",
-            "commit",
-            "-m",
-            "fixture",
-        ],
-    );
-    let worktree = f.repo.join(".claude/worktrees/topic_fix");
-    super::mcp_protocol::git(
-        &f.repo,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            worktree.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
-    let subdir = worktree.join("src");
-    fs::create_dir(&subdir).unwrap();
-    assert!(!worktree.join(".memhub").exists());
+    let subdir = f.nested_checkout();
+    let metadata = subdir.parent().unwrap().join(".memhub");
+    let example_before = fs::read(metadata.join("config.example.toml")).unwrap();
     let old = f.automatic_dir();
-    let new = claude_fixture_dir(
-        &f.home,
-        f.temp.path(),
-        "-checkout-before--claude-worktrees-topic-fix",
-    );
+    let new = f.worktree_automatic_dir();
     let history = session(&old, "primary-only", 99);
     f.set_override(&old);
     let before = fs::read(f.config_path()).unwrap();
@@ -316,6 +331,9 @@ fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_mem
         );
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
+    run(&["code", "index", "--json"]);
+    let cache = metadata.join("code_index.sqlite");
+    let cache_before = fs::read(&cache).unwrap();
     let preview = run(&["transcript", "discover", "--json"]);
     assert_eq!(
         preview["transcript_discovery"]["configured_dir"].as_str(),
@@ -413,10 +431,106 @@ fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_mem
         );
     }
     assert_eq!(fs::read(old.join("primary-only.jsonl")).unwrap(), history);
-    assert!(
-        !worktree.join(".memhub").exists(),
-        "storage stays in primary memory root"
+    assert!(!metadata.join("config.toml").exists());
+    assert!(!metadata.join("project.sqlite").exists());
+    assert_eq!(fs::read(cache).unwrap(), cache_before);
+    assert_eq!(
+        fs::read(metadata.join("config.example.toml")).unwrap(),
+        example_before
     );
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn session_scraper_cli_sync_adopt_reopens_the_shared_store_for_the_invoking_checkout() {
+    let local = Fixture::new();
+    let source = Fixture::new();
+    let drive = local.temp.path().join("drive");
+    for f in [&local, &source] {
+        let mut config = f.config();
+        config.sync.enabled = true;
+        config.sync.project_id = "transcript-adopt-test".into();
+        config.sync.drive_subpath = drive.to_str().unwrap().into();
+        config.save(&f.config_path()).unwrap();
+    }
+    let subdir = local.nested_checkout();
+    source.ok(&["fact", "add", "from-snapshot", "remote content"]);
+    source.ok(&["sync", "snapshot"]);
+    local.ok(&["fact", "add", "before-restore", "local content"]);
+    local.enable_metrics();
+    let primary_dir = local.automatic_dir();
+    let worktree_dir = local.worktree_automatic_dir();
+    let primary = session(&primary_dir, "primary-only", 99);
+    let worktree = session(&worktree_dir, "worktree-only", 7);
+
+    // Use the CLI's default Drive path (another maintained open) and inspect
+    // SQLite directly afterwards so verification cannot trigger another scrape.
+    let out = local.run_from(&subdir, &["sync", "adopt", "--yes", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let adopted: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let backup = Path::new(adopted["backup_path"].as_str().unwrap());
+    assert_eq!(
+        backup.canonicalize().unwrap(),
+        local
+            .repo
+            .canonicalize()
+            .unwrap()
+            .join(".memhub/backups/sync/last-replaced.sqlite")
+    );
+    let fact = |db: &Connection| {
+        db.query_row("SELECT key FROM facts", [], |r| r.get::<_, String>(0))
+            .unwrap()
+    };
+    assert_eq!(fact(&local.db()), "from-snapshot");
+    assert_eq!(fact(&Connection::open(backup).unwrap()), "before-restore");
+    let sessions = |db: &Connection| {
+        db.prepare("SELECT session_id, input_tokens FROM session_metrics ORDER BY session_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let expected = [("worktree-only".to_string(), 7)];
+    assert_eq!(sessions(&Connection::open(backup).unwrap()), expected);
+    assert_eq!(sessions(&local.db()), expected);
+    assert_eq!(
+        fs::read(primary_dir.join("primary-only.jsonl")).unwrap(),
+        primary
+    );
+    assert_eq!(
+        fs::read(worktree_dir.join("worktree-only.jsonl")).unwrap(),
+        worktree
+    );
+}
+
+#[test]
+fn transcript_cli_does_not_bypass_damaged_local_memory() {
+    let f = Fixture::new();
+    let subdir = f.nested_checkout();
+    let metadata = subdir.parent().unwrap().join(".memhub");
+    for marker in ["config.toml", "project.sqlite-wal"] {
+        let marker = metadata.join(marker);
+        fs::write(&marker, "").unwrap();
+        let out = f.run_from(&subdir, &["status", "--json"]);
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        let (missing, _) = error
+            .split_once("memhub database missing at ")
+            .and_then(|(_, rest)| rest.split_once(" but "))
+            .unwrap_or_else(|| panic!("{error}"));
+        let missing = Path::new(missing);
+        assert_eq!(
+            missing.parent().unwrap().canonicalize().unwrap(),
+            metadata.canonicalize().unwrap()
+        );
+        assert_eq!(missing.file_name().unwrap(), "project.sqlite");
+        fs::remove_file(marker).unwrap();
+    }
 }
 
 #[test]

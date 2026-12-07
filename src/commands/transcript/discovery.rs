@@ -21,7 +21,7 @@ pub struct DiscoveryReport {
 /// Preview without an approved selection, or revalidate that selection before editing.
 pub(crate) fn run(start: &Path, approved: Option<&DiscoveryReport>) -> Result<DiscoveryReport> {
     // Do not open the DB: even previewing must not scrape or prune historical sessions.
-    let paths = db::discover_paths(start)?;
+    let paths = db::discover_project_paths(start)?;
     let mut raw = std::fs::read_to_string(&paths.config_path)?;
     let config: ProjectConfig = toml::from_str(&raw)?;
     let automatic_dir = default_claude_transcripts_dir(start).ok_or_else(|| {

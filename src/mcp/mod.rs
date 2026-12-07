@@ -1226,16 +1226,12 @@ impl ServerHandler for MemhubServer {
         let call = self
             .tool_router
             .call(ToolCallContext::new(self, request, context));
-        #[cfg(feature = "metrics")]
-        if self.binding.memory_root() != self.binding.code_root() {
-            return crate::db::with_bound_claude_checkout(
-                self.binding.memory_root(),
-                self.binding.code_root(),
-                call,
-            )
-            .await;
-        }
-        call.await
+        crate::db::with_bound_project_roots(
+            self.binding.memory_root(),
+            self.binding.code_root(),
+            call,
+        )
+        .await
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
