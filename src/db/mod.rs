@@ -612,7 +612,7 @@ pub fn global_schema_mismatch(ctx: &ProjectContext) -> Option<String> {
 
 /// Find the nearest metadata directory, including checkout-local code caches.
 pub fn discover_paths(start: &Path) -> Result<ProjectPaths> {
-    discover_paths_inner(start, false)
+    discover_paths_with_metadata(start).map(|(paths, _)| paths)
 }
 
 pub(crate) fn discover_project_paths(start: &Path) -> Result<ProjectPaths> {
@@ -622,10 +622,23 @@ pub(crate) fn discover_project_paths(start: &Path) -> Result<ProjectPaths> {
     {
         return Ok(ProjectPaths::for_repo_root(start));
     }
-    discover_paths_inner(start, true)
+    let (paths, metadata) = discover_paths_with_metadata(start)?;
+    if is_checkout_metadata_only(&paths, &metadata)?
+        && let Some(ancestor) = paths.repo_root.parent()
+        && let Ok(parent) = discover_paths(ancestor)
+        && parent.db_path.is_file()
+        && crate::git_checkout::can_share_worktree_memory(
+            start,
+            &paths.repo_root,
+            &parent.repo_root,
+        )
+    {
+        return Ok(parent);
+    }
+    Ok(paths)
 }
 
-fn discover_paths_inner(start: &Path, skip_checkout_metadata: bool) -> Result<ProjectPaths> {
+fn discover_paths_with_metadata(start: &Path) -> Result<(ProjectPaths, fs::Metadata)> {
     // The machine-global store lives at `~/.memhub` and shares the
     // `.memhub` dirname with per-repo stores. Without this guard,
     // discovery walking up from a cwd that is *not* inside any repo
@@ -644,12 +657,10 @@ fn discover_paths_inner(start: &Path, skip_checkout_metadata: bool) -> Result<Pr
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        if is_global_only_store(&paths, global_memhub_dir.as_deref())
-            || (skip_checkout_metadata && is_checkout_metadata_only(&paths, &metadata)?)
-        {
+        if is_global_only_store(&paths, global_memhub_dir.as_deref()) {
             continue;
         }
-        return Ok(paths);
+        return Ok((paths, metadata));
     }
 
     Err(MemhubError::NotInitialized {
@@ -805,8 +816,7 @@ mod tests {
         fs::write(parent_metadata.join(CONFIG_FILENAME), "").unwrap();
         let bound = temp.path().join("worktree");
         let paths = ProjectPaths::for_repo_root(&bound);
-        fs::create_dir_all(&paths.memhub_dir).unwrap();
-        fs::write(paths.memhub_dir.join(CONFIG_EXAMPLE_FILENAME), "").unwrap();
+        fs::create_dir(&bound).unwrap();
         assert_eq!(
             discover_project_paths(&bound).unwrap().repo_root,
             temp.path()

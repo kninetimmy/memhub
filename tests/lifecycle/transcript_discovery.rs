@@ -48,7 +48,11 @@ impl Fixture {
     }
 
     fn ok(&self, args: &[&str]) -> Vec<u8> {
-        let out = self.run(args);
+        self.ok_from(&self.repo, args)
+    }
+
+    fn ok_from(&self, start: &Path, args: &[&str]) -> Vec<u8> {
+        let out = self.run_from(start, args);
         assert!(
             out.status.success(),
             "{args:?}: {}",
@@ -86,7 +90,7 @@ impl Fixture {
         self.repo = moved;
     }
 
-    fn nested_checkout(&self) -> PathBuf {
+    fn seed_git(&self) {
         use super::mcp_protocol::git;
 
         git(&self.repo, &["init"]);
@@ -106,6 +110,12 @@ impl Fixture {
                 "fixture",
             ],
         );
+    }
+
+    fn nested_checkout(&self) -> PathBuf {
+        use super::mcp_protocol::git;
+
+        self.seed_git();
         let worktree = self.repo.join(".claude/worktrees/topic_fix");
         git(
             &self.repo,
@@ -331,6 +341,11 @@ fn transcript_session_scraper_nested_git_worktree_uses_invoking_checkout_not_mem
         );
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
+    assert_eq!(
+        run(&["transcript", "discover", "--json"])["transcript_discovery"]["automatic_dir"]
+            .as_str(),
+        new.to_str()
+    );
     run(&["code", "index", "--json"]);
     let cache = metadata.join("code_index.sqlite");
     let cache_before = fs::read(&cache).unwrap();
@@ -516,21 +531,153 @@ fn transcript_cli_does_not_bypass_damaged_local_memory() {
     for marker in ["config.toml", "project.sqlite-wal"] {
         let marker = metadata.join(marker);
         fs::write(&marker, "").unwrap();
-        let out = f.run_from(&subdir, &["status", "--json"]);
-        assert!(!out.status.success());
-        let error = String::from_utf8_lossy(&out.stderr);
-        let (missing, _) = error
-            .split_once("memhub database missing at ")
-            .and_then(|(_, rest)| rest.split_once(" but "))
-            .unwrap_or_else(|| panic!("{error}"));
-        let missing = Path::new(missing);
-        assert_eq!(
-            missing.parent().unwrap().canonicalize().unwrap(),
-            metadata.canonicalize().unwrap()
-        );
-        assert_eq!(missing.file_name().unwrap(), "project.sqlite");
+        assert_local_missing_database(f.run_from(&subdir, &["status", "--json"]), &metadata);
         fs::remove_file(marker).unwrap();
     }
+}
+
+fn assert_local_missing_database(out: Output, metadata: &Path) {
+    assert!(
+        !out.status.success(),
+        "opened parent memory: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let error = String::from_utf8_lossy(&out.stderr);
+    let (missing, _) = error
+        .split_once("memhub database missing at ")
+        .and_then(|(_, rest)| rest.split_once(" but "))
+        .unwrap_or_else(|| panic!("{error}"));
+    let missing = Path::new(missing);
+    assert_eq!(
+        missing.parent().unwrap().canonicalize().unwrap(),
+        metadata.canonicalize().unwrap()
+    );
+    assert_eq!(missing.file_name().unwrap(), "project.sqlite");
+}
+
+#[test]
+fn transcript_session_scraper_independent_nested_clone_cannot_open_parent_store() {
+    use super::mcp_protocol::git;
+
+    let f = Fixture::new();
+    f.seed_git();
+    f.ok(&["fact", "add", "parent-only", "keep this fact"]);
+    f.enable_metrics();
+    // Cloning the same commits still creates an independent Git common directory.
+    git(&f.repo, &["clone", "--local", ".", "independent"]);
+    let clone = f.repo.join("independent");
+    let clone_dir = claude_fixture_dir(&f.home, f.temp.path(), "-checkout-before-independent");
+    session(&clone_dir, "clone-only", 99);
+    let db_before = f.db_bytes();
+    let config_before = fs::read(f.config_path()).unwrap();
+
+    let write = f.run_from(&clone, &["fact", "add", "clone-only", "not a parent fact"]);
+    let status = f.run_from(&clone, &["status", "--json"]);
+    for out in [write, status] {
+        assert_local_missing_database(out, &clone.join(".memhub"));
+    }
+    assert_eq!(f.db_bytes(), db_before);
+    assert_eq!(fs::read(f.config_path()).unwrap(), config_before);
+    assert!(!clone.join(".memhub/project.sqlite").exists());
+}
+
+#[test]
+fn transcript_cli_requires_verifiable_registered_worktree_identity_for_shared_store() {
+    let f = Fixture::new();
+    let subdir = f.nested_checkout();
+    let worktree = subdir.parent().unwrap();
+    let gitfile = fs::read(worktree.join(".git")).unwrap();
+    let db_before = f.db_bytes();
+
+    for (name, marker) in [
+        ("not-registered", gitfile.as_slice()),
+        ("missing-gitdir", b"gitdir: unavailable\n".as_slice()),
+    ] {
+        let checkout = f.repo.join(name);
+        let metadata = checkout.join(".memhub");
+        fs::create_dir_all(&metadata).unwrap();
+        fs::write(checkout.join(".git"), marker).unwrap();
+        fs::copy(
+            worktree.join(".memhub/config.example.toml"),
+            metadata.join("config.example.toml"),
+        )
+        .unwrap();
+        assert_local_missing_database(f.run_from(&checkout, &["status", "--json"]), &metadata);
+    }
+    assert_eq!(f.db_bytes(), db_before);
+}
+
+#[test]
+fn transcript_session_scraper_initialized_subproject_uses_its_own_claude_folder() {
+    let f = Fixture::new();
+    f.seed_git();
+    let subproject = f.repo.join("frontend");
+    let deeper = subproject.join("src");
+    fs::create_dir_all(&deeper).unwrap();
+    f.ok_from(&subproject, &["init"]);
+    let subproject_config = subproject.join(".memhub/config.toml");
+    let mut cfg = ProjectConfig::load(&subproject_config).unwrap();
+    cfg.metrics.enabled = true;
+    cfg.metrics.retention_days = 0;
+    cfg.save(&subproject_config).unwrap();
+    let parent = f.automatic_dir();
+    let local = claude_fixture_dir(&f.home, f.temp.path(), "-checkout-before-frontend");
+    session(&parent, "parent-only", 99);
+    let body = session(&local, "frontend-only", 7);
+    let parent_before = f.db_bytes();
+    let json =
+        |cwd: &Path, args: &[&str]| serde_json::from_slice::<Value>(&f.ok_from(cwd, args)).unwrap();
+
+    #[cfg(feature = "metrics")]
+    {
+        let status = json(&subproject, &["metrics", "status", "--json"]);
+        assert_eq!(
+            status["resolved_claude_transcripts_dir"].as_str(),
+            local.to_str()
+        );
+        assert_eq!(status["stats"]["session_rows"], 1);
+        let db = Connection::open(subproject.join(".memhub/project.sqlite")).unwrap();
+        let marker: (String, i64) = db
+            .query_row(
+                "SELECT session_id, input_tokens FROM session_metrics",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(marker, ("frontend-only".to_string(), 7));
+    }
+    let archived = json(
+        &deeper,
+        &[
+            "transcript",
+            "archive",
+            "--agent",
+            "claude",
+            "--session-id",
+            "frontend-only",
+            "--yes",
+            "--json",
+        ],
+    );
+    let report = &archived["transcript_archive"];
+    assert_eq!(
+        Path::new(report["source_path"].as_str().unwrap()),
+        local.join("frontend-only.jsonl")
+    );
+    let archive = Path::new(report["archive_path"].as_str().unwrap());
+    let archive_dir = subproject
+        .canonicalize()
+        .unwrap()
+        .join(".memhub/transcripts");
+    assert_eq!(
+        archive.canonicalize().unwrap().parent(),
+        Some(archive_dir.as_path())
+    );
+    assert_eq!(
+        zstd::decode_all(fs::File::open(archive).unwrap()).unwrap(),
+        body
+    );
+    assert_eq!(f.db_bytes(), parent_before);
 }
 
 #[test]

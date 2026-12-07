@@ -18,20 +18,18 @@ pub(crate) fn detect_codex_sessions_dir() -> Option<PathBuf> {
 pub(crate) fn default_claude_transcripts_dir(start: &Path) -> Option<PathBuf> {
     let home = crate::db::home_dir().ok()?;
     let start = start.canonicalize().ok()?;
-    // A nested Git worktree may share ancestor memory without sharing Claude sessions.
+    // Use the nearer root: an initialized subproject inside Git has its own
+    // Claude sessions, as does a worktree that shares memory with an ancestor.
+    let project = crate::db::discover_paths(&start).ok();
     let root = start
         .ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            crate::db::discover_project_paths(&start)
-                .ok()
-                .map(|p| p.repo_root)
+        .find(|dir| {
+            project.as_ref().is_some_and(|p| p.repo_root == *dir) || dir.join(".git").exists()
         })
-        .unwrap_or(start);
+        .unwrap_or(&start);
     Some(
         home.join(".claude/projects")
-            .join(encode_claude_project_dir(&root)),
+            .join(encode_claude_project_dir(root)),
     )
 }
 
