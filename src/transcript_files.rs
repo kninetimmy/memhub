@@ -6,7 +6,11 @@
 //! one definition of each agent's on-disk layout.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+use crate::Result;
+use crate::git_checkout::{binding_error, can_share_worktree_memory};
 
 pub(crate) fn detect_codex_sessions_dir() -> Option<PathBuf> {
     let home = crate::db::home_dir().ok()?;
@@ -14,33 +18,40 @@ pub(crate) fn detect_codex_sessions_dir() -> Option<PathBuf> {
     candidate.is_dir().then_some(candidate)
 }
 
-/// Compute the current checkout's conventional folder even before Claude creates it.
-pub(crate) fn default_claude_transcripts_dir(start: &Path) -> Option<PathBuf> {
-    let home = crate::db::home_dir().ok()?;
-    let start = start.canonicalize().ok()?;
-    // Use the nearer root: an initialized subproject inside Git has its own
-    // Claude sessions, as does a worktree that shares memory with an ancestor.
-    let project = crate::db::discover_paths(&start).ok();
+/// Compute the conventional folder only for the selected store or a registered peer.
+pub(crate) fn default_claude_transcripts_dir(start: &Path, memory_root: &Path) -> Result<PathBuf> {
+    let start = start.canonicalize()?;
+    let memory_root = memory_root.canonicalize()?;
+    // A nearer Git boundary can belong to a different project even without .memhub.
     let root = start
         .ancestors()
         .find(|dir| {
-            project.as_ref().is_some_and(|p| p.repo_root == *dir) || dir.join(".git").exists()
+            *dir == memory_root
+                || !fs::symlink_metadata(dir.join(".git"))
+                    .is_err_and(|err| err.kind() == ErrorKind::NotFound)
         })
-        .unwrap_or(&start);
-    Some(
-        home.join(".claude/projects")
-            .join(encode_claude_project_dir(root)),
-    )
+        .filter(|root| *root == memory_root || can_share_worktree_memory(&start, root, &memory_root))
+        .ok_or_else(|| {
+            binding_error(format!(
+                "cannot use automatic Claude transcript discovery from '{}' with the memory store at '{}'; +                 run from its checkout or initialize this checkout separately",
+                start.display(),
+                memory_root.display(),
+            ))
+        })?;
+    Ok(crate::db::home_dir()?
+        .join(".claude/projects")
+        .join(encode_claude_project_dir(root)))
 }
 
 pub(crate) fn resolve_claude_transcripts_dir(
     configured: &str,
-    repo_root: &Path,
-) -> Option<PathBuf> {
+    start: &Path,
+    memory_root: &Path,
+) -> Result<PathBuf> {
     if configured.is_empty() {
-        default_claude_transcripts_dir(repo_root)
+        default_claude_transcripts_dir(start, memory_root)
     } else {
-        Some(PathBuf::from(configured))
+        Ok(PathBuf::from(configured))
     }
 }
 

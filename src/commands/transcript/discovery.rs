@@ -24,12 +24,7 @@ pub(crate) fn run(start: &Path, approved: Option<&DiscoveryReport>) -> Result<Di
     let paths = db::discover_project_paths(start)?;
     let mut raw = std::fs::read_to_string(&paths.config_path)?;
     let config: ProjectConfig = toml::from_str(&raw)?;
-    let automatic_dir = default_claude_transcripts_dir(start).ok_or_else(|| {
-        MemhubError::InvalidInput(
-            "cannot derive the Claude transcript folder from the current checkout and home directory"
-                .to_string(),
-        )
-    })?;
+    let automatic_dir = default_claude_transcripts_dir(start, &paths.repo_root)?;
     let configured_dir = (!config.metrics.claude_transcripts_dir.is_empty())
         .then(|| PathBuf::from(&config.metrics.claude_transcripts_dir));
     let can_use_automatic = configured_dir

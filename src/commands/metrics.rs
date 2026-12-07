@@ -76,8 +76,13 @@ pub(crate) fn query_tool_data_with_claude_root(
         });
     }
 
-    let transcripts_dir = resolve_claude_transcripts_dir(&cfg.claude_transcripts_dir, claude_root)
-        .map(|dir| dir.to_string_lossy().into_owned());
+    let transcripts_dir = resolve_claude_transcripts_dir(
+        &cfg.claude_transcripts_dir,
+        claude_root,
+        &ctx.paths.repo_root,
+    )
+    .ok()
+    .map(|dir| dir.to_string_lossy().into_owned());
 
     // MAX(ended_at) across all scraped sessions — most recent scrape advance.
     let last_scrape_ts: Option<String> = ctx
@@ -390,7 +395,9 @@ pub fn status(start: &Path) -> Result<MetricsStatus> {
         resolved_claude_transcripts_dir: resolve_claude_transcripts_dir(
             &cfg.claude_transcripts_dir,
             start,
+            &ctx.paths.repo_root,
         )
+        .ok()
         .map(|dir| dir.to_string_lossy().into_owned()),
         config: cfg,
         recall_rows,
@@ -414,8 +421,8 @@ pub fn enable(start: &Path) -> Result<EnableResult> {
         .metrics
         .claude_transcripts_dir
         .is_empty()
-        .then(|| default_claude_transcripts_dir(start))
-        .flatten()
+        .then(|| default_claude_transcripts_dir(start, &ctx.paths.repo_root))
+        .and_then(Result::ok)
         .filter(|dir| dir.is_dir())
         .map(|dir| dir.to_string_lossy().into_owned());
 

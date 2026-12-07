@@ -6,8 +6,7 @@ use std::process::Command;
 
 use crate::{MemhubError, Result};
 
-/// Allow a cache-only metadata directory to defer to memory in a registered peer checkout.
-/// Missing or unverifiable Git identity leaves the local discovery result in place.
+/// Require both roots to be verified, distinct checkouts of the same repository.
 pub(crate) fn can_share_worktree_memory(
     start: &Path,
     local_root: &Path,

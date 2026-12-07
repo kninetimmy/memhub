@@ -89,9 +89,10 @@ pub(crate) fn scrape_with_claude_root(
         return;
     }
 
-    if let Some(dir) = crate::transcript_files::resolve_claude_transcripts_dir(
+    if let Ok(dir) = crate::transcript_files::resolve_claude_transcripts_dir(
         &cfg.claude_transcripts_dir,
         claude_root,
+        repo_root,
     ) && let Err(err) = scrape_claude_dir(conn, &dir)
     {
         log::warn!("session_metrics scrape of {} failed: {err}", dir.display());

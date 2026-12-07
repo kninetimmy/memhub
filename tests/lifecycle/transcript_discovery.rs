@@ -132,6 +132,16 @@ impl Fixture {
         subdir
     }
 
+    fn independent_checkout_without_metadata(&self) -> PathBuf {
+        self.seed_git();
+        let checkout = self.repo.join("independent");
+        let subdir = checkout.join("src");
+        fs::create_dir_all(&subdir).unwrap();
+        super::mcp_protocol::git(&checkout, &["init"]);
+        assert!(!checkout.join(".memhub").exists());
+        subdir
+    }
+
     fn worktree_automatic_dir(&self) -> PathBuf {
         claude_fixture_dir(
             &self.home,
@@ -579,6 +589,80 @@ fn transcript_session_scraper_independent_nested_clone_cannot_open_parent_store(
     assert_eq!(f.db_bytes(), db_before);
     assert_eq!(fs::read(f.config_path()).unwrap(), config_before);
     assert!(!clone.join(".memhub/project.sqlite").exists());
+}
+
+#[test]
+fn transcript_archive_cannot_copy_from_independent_checkout_without_metadata() {
+    let f = Fixture::new();
+    let start = f.independent_checkout_without_metadata();
+    let dir = claude_fixture_dir(&f.home, f.temp.path(), "-checkout-before-independent");
+    let body = session(&dir, "independent-only", 99);
+    let out = f.run_from(
+        &start,
+        &[
+            "transcript",
+            "archive",
+            "--agent",
+            "claude",
+            "--session-id",
+            "independent-only",
+            "--yes",
+        ],
+    );
+
+    let rows: i64 = f
+        .db()
+        .query_row("SELECT COUNT(*) FROM session_transcripts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "archived a session into the parent database");
+    assert!(!f.repo.join(".memhub/transcripts").exists());
+    assert_eq!(fs::read(dir.join("independent-only.jsonl")).unwrap(), body);
+
+    f.set_override(&f.automatic_dir());
+    let config_before = fs::read(f.config_path()).unwrap();
+    let reset = f.run_from(&start, &["transcript", "discover", "--yes"]);
+    for refusal in [out, reset] {
+        assert!(!refusal.status.success());
+        let error = String::from_utf8_lossy(&refusal.stderr);
+        assert!(
+            error.contains("cannot use automatic Claude transcript discovery"),
+            "{error}"
+        );
+    }
+    assert_eq!(fs::read(f.config_path()).unwrap(), config_before);
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn transcript_session_scraper_skips_independent_checkout_without_metadata() {
+    let f = Fixture::new();
+    let start = f.independent_checkout_without_metadata();
+    f.enable_metrics();
+    let dir = claude_fixture_dir(&f.home, f.temp.path(), "-checkout-before-independent");
+    session(&dir, "independent-only", 99);
+
+    for args in [
+        ["status", "--json"].as_slice(),
+        ["metrics", "rescan", "--json"].as_slice(),
+    ] {
+        f.ok_from(&start, args);
+        let rows: (i64, i64) = f
+            .db()
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0) FROM session_metrics",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, (0, 0), "{args:?} imported sessions into the parent");
+    }
+    let out = f.ok_from(&start, &["metrics", "status", "--json"]);
+    let metrics: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        metrics.get("resolved_claude_transcripts_dir"),
+        Some(&Value::Null)
+    );
+    assert_eq!(metrics["stats"]["session_rows"], 0);
 }
 
 #[test]

@@ -222,7 +222,7 @@ where
 
     let ctx = db::open_project_with_claude_root(start, claude_root)?;
     let retention_days = ctx.config.wrap_up.transcript_retention_days;
-    let dir = resolve_transcript_dir(&ctx.config, claude_root, agent)?;
+    let dir = resolve_transcript_dir(&ctx.config, claude_root, &ctx.paths.repo_root, agent)?;
     let source = resolve_source(agent, &dir, &session_id)?;
 
     // Belt-and-suspenders for every filesystem-backed agent (Claude and
@@ -440,25 +440,25 @@ fn assert_source_contained(dir: &Path, source: &Path) -> Result<()> {
 /// Claude's default is computable before the folder exists.
 fn resolve_transcript_dir(
     config: &ProjectConfig,
-    repo_root: &Path,
+    claude_root: &Path,
+    memory_root: &Path,
     agent: Agent,
 ) -> Result<PathBuf> {
-    let (resolved, config_key) = match agent {
-        Agent::Claude => (
-            transcript_files::resolve_claude_transcripts_dir(
+    let resolved = match agent {
+        Agent::Claude => {
+            return transcript_files::resolve_claude_transcripts_dir(
                 &config.metrics.claude_transcripts_dir,
-                repo_root,
-            ),
-            "claude",
-        ),
-        Agent::Codex => (
+                claude_root,
+                memory_root,
+            );
+        }
+        Agent::Codex => {
             if config.metrics.codex_transcripts_dir.is_empty() {
                 transcript_files::detect_codex_sessions_dir()
             } else {
                 Some(PathBuf::from(&config.metrics.codex_transcripts_dir))
-            },
-            "codex",
-        ),
+            }
+        }
         Agent::OpenCode => {
             return Err(MemhubError::InvalidInput(
                 "OpenCode transcripts come from the local session-export API, not a transcript directory"
@@ -468,14 +468,13 @@ fn resolve_transcript_dir(
     };
 
     resolved.ok_or_else(|| {
-        MemhubError::InvalidInput(format!(
-            "cannot resolve the {} transcript directory: it is not set in \
-             [metrics] {}_transcripts_dir and auto-detection found nothing. \
+        MemhubError::InvalidInput(
+            "cannot resolve the Codex transcript directory: it is not set in \
+             [metrics] codex_transcripts_dir and auto-detection found nothing. \
              Set it directly or create the agent's \
-             transcript directory first.",
-            agent.label(),
-            config_key,
-        ))
+             transcript directory first."
+                .to_string(),
+        )
     })
 }
 
