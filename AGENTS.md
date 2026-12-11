@@ -57,22 +57,6 @@ not write to them; ignore them.
 - Do not pretend MCP, markdown sync, git ingestion, routing, or confidence decay are implemented before they exist.
 - Keep `docs/reference/memhub-prd.md` verbatim.
 
-<!-- BEGIN MANAGED: delegation-policy (per-repo; delete this whole block to revert) -->
-## Delegation (this repo)
-
-memhub is Orch-managed, so delegation follows Orch and this repo adds no
-exception of its own:
-
-- **Spawn only Orch's `orch-*` role agents.** Read-only exploration goes to
-  `orch-scout`.
-- **Tracked-file changes ship only through a Delivery run** whose plan gate the
-  user approved. The engine routes each issue's executor and reviewer from
-  `.orchestrator/config.toml`; never choose or override a subagent's model
-  yourself.
-- **The main session keeps** design decisions, scope, and every memhub write.
-  Subagents execute and report back; they never write to memhub.
-<!-- END MANAGED: delegation-policy -->
-
 ## Safety gates
 
 Two agent-facing gates never move out of this file, because acting without them is destructive or misleading:
@@ -130,15 +114,3 @@ Never Grep for code by intent before `locate`. Never read `PROJECT_LEDGER.md` be
 `propose_decision`, durable on `memhub review accept`.
 (Carrier note: Claude Code gets these rules from the MCP `instructions` field; this block is
 the Codex/OpenCode/Antigravity fallback pending the Wave 4 delivery spike.)
-
-<!-- orchestrator:managed:start version=1 -->
-This file is partially managed by Orch (see `.orchestrator/config.toml`).
-- In **Assist** mode, tracked-file changes are mechanically denied; a mutating
-  request triggers read-only planning instead.
-- In **Delivery** mode, work happens in an isolated per-issue worktree, never in
-  this checkout directly.
-- Model/effort routing, concurrency, and host plugin setup live in
-  `.orchestrator/config.toml` — edit that file, not this block.
-- Orch upgrades this block through Delivery. Do not hand-edit it; a hand edit
-  blocks the next install/upgrade until reverted or removed.
-<!-- orchestrator:managed:end -->
