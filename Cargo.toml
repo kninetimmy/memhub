@@ -95,6 +95,11 @@ debug = "line-tables-only"
 [profile.test]
 incremental = false
 
+# Windows upgrade tests hash the full executable before and after the handoff.
+# Optimize our SHA-256 dependency; rmcp uses a separate sha2 version.
+[profile.test.package."sha2@0.10"]
+opt-level = 3
+
 [build-dependencies]
 sha2 = "0.10"
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
