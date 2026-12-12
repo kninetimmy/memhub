@@ -409,6 +409,24 @@ fn skill_resync_additive_idempotent_and_conservative() {
         assert!(text[prune..render].contains("unavailable on this binary"));
         assert!(text[render..].contains("durable or prune writes"));
     }
+    for (path, host) in installed_wrapper_paths(home.path(), "prune")
+        .into_iter()
+        .zip(["claude", "codex", "opencode", "", "antigravity"])
+    {
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        if host.is_empty() {
+            assert!(text.contains("skill by ID `prune`"));
+        } else {
+            assert!(
+                text.contains(&format!("memhub prune policy --host {host}")),
+                "{path:?}"
+            );
+            assert!(text.contains("explicit human approval"));
+            assert!(!text.contains("memhub fact add"));
+        }
+    }
+    let policy = std::fs::read_to_string(codex_dir.join("prune/agents/openai.yaml")).unwrap();
+    assert!(policy.contains("allow_implicit_invocation: false"));
     // viz has no template in any build, so no viz wrapper is ever installed.
     for (name, enabled) in [("metrics", cfg!(feature = "metrics")), ("viz", false)] {
         for path in installed_wrapper_paths(home.path(), name) {

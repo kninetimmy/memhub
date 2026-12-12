@@ -3,11 +3,13 @@
 mod apply;
 mod backups;
 mod dismissal;
+mod policy;
 mod similarity;
 pub(super) use apply::binding::Binding as LocalDatabaseBinding;
-pub use apply::{Host as ApplyHost, apply, scan_for_review, scan_for_wrap_up};
+pub use apply::{Host as ApplyHost, apply, apply_standalone, scan_for_review, scan_for_wrap_up};
 pub(super) use backups::RETAIN as BACKUPS_RETENTION_COUNT;
 pub use dismissal::dismiss;
+pub(crate) use policy::review_policy;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;

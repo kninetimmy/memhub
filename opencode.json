@@ -54,6 +54,10 @@
       "description": "Rebuild memhub embeddings",
       "template": "Use the memhub reindex skill. Arguments: $ARGUMENTS"
     },
+    "prune": {
+      "description": "Review Memhub cleanup candidates",
+      "template": "Load the memhub skill by ID `prune` for this user-requested review. Arguments: $ARGUMENTS"
+    },
     "upgrade": {
       "description": "Upgrade memhub on this machine",
       "template": "Use the memhub upgrade skill. Arguments: $ARGUMENTS"

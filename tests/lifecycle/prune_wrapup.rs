@@ -33,6 +33,93 @@ fn refuse(f: &Fixture, request: &Value, error: &str) {
 }
 
 #[test]
+fn standalone_review_uses_guarded_offers_and_attributes_each_hosts_writes() {
+    let f = Fixture::new();
+    f.db()
+        .execute_batch(
+            "INSERT INTO tasks(title,updated_at) VALUES ('idle','2000-01-01');
+         INSERT INTO facts(key,value) VALUES ('backend','old');",
+        )
+        .unwrap();
+    let report =
+        f.json(&["prune", "scan", "--for-review", "--json", "--cache"])["prune_wrap_up"].clone();
+    assert_eq!(report, scan(&f));
+    let old_task = request(&report, row_item(&report, "idle_task", 1), "done");
+    f.db()
+        .execute("UPDATE tasks SET notes='still active' WHERE id=1", [])
+        .unwrap();
+    write(&f, &old_task);
+    let failed = f.run(&[
+        "prune",
+        "apply",
+        "--request",
+        TOKEN,
+        "--host",
+        "opencode",
+        "--standalone",
+    ]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("missing, changed"));
+
+    for host in ["claude", "codex", "opencode", "antigravity"] {
+        let policy = String::from_utf8(f.ok(&["prune", "policy", "--host", host])).unwrap();
+        assert!(policy.contains("memhub prune scan --for-review --json --cache"));
+        assert!(policy.contains("separate, explicit human approval"));
+        assert!(policy.contains("separately naming and approving each exact group"));
+        assert!(policy.contains("On the first apply failure, stop"));
+        assert!(policy.contains(&format!("memhub render --actor {host}:prune")));
+        let cmd = format!("memhub prune apply --request <token> --host {host} --standalone");
+        assert!(policy.contains(&cmd));
+        let mut update = request(&report, row_item(&report, "stale_fact", 1), "update_value");
+        update["replacement"] = json!(format!("approved by {host}"));
+        write(&f, &update);
+        let applied = f.json(&[
+            "prune",
+            "apply",
+            "--request",
+            TOKEN,
+            "--host",
+            host,
+            "--standalone",
+        ]);
+        let id = applied["prune_apply"]["pending_id"].as_i64().unwrap();
+        let db = f.db();
+        let (actor, raw, audit): (String, String, String) = db
+            .query_row(
+                "SELECT p.actor, p.actor_raw, w.actor FROM pending_writes p
+             JOIN writes_log w ON w.table_name='pending_writes' AND w.row_id=p.id
+             WHERE p.id=?1 AND p.status='pending'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            actor,
+            if host == "claude" {
+                "claude-code"
+            } else {
+                host
+            }
+        );
+        assert_eq!(raw, format!("{host}:prune"));
+        assert_eq!(audit, raw);
+    }
+    let db = f.db();
+    assert_eq!(
+        db.query_row("SELECT value FROM facts WHERE id=1", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "old"
+    );
+    assert_eq!(
+        db.query_row("SELECT status FROM tasks WHERE id=1", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "open"
+    );
+}
+
+#[test]
 fn doc_relocation_withdraws_a_previously_reviewed_wrapup_archive() {
     let mut f = Fixture::new();
     fs::create_dir(f.repo.join("docs")).unwrap();

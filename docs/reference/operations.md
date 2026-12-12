@@ -2609,6 +2609,22 @@ window, and `task show` still supplies full notes on demand.
 
 ## Prune review
 
+### Standalone guided review
+
+Use `/prune` on Claude Code, OpenCode or Antigravity, or `$prune` on
+Codex, to review cleanup without ending a session. This is a separate
+invocation of the same review used by `/wrap-up --prune`. A status count
+or upgrade report is informational and never starts a review.
+
+Each wrapper reads `memhub prune policy --host <host>` from the installed
+binary. The standalone scan uses `--for-review`, an alias of `--for-wrap-up`
+with the same version 1 `prune_wrap_up` JSON report. Both reviews use the
+local score cache unless you ask to omit it. The approval and recovery rules
+below apply to both. Standalone apply adds `--standalone` for `<host>:prune`
+attribution. After the approved actions succeed, the agent renders once.
+With no approved actions it stops without rendering. It never runs ordinary
+wrap-up writes, archives a transcript or pushes a sync snapshot.
+
 ### During wrap-up (opt-in)
 
 Before, wrap-up went straight from successful ordinary writes to render, then

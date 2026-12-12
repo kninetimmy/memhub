@@ -1599,6 +1599,9 @@ pub fn run(cli: Cli) -> Result<()> {
             }
         },
         TopLevelCommand::Prune { command } => match command {
+            PruneCommand::Policy { host } => {
+                print!("{}", commands::prune::review_policy(Some(host)));
+            }
             PruneCommand::Scan {
                 json: as_json,
                 for_wrap_up,
@@ -1613,8 +1616,16 @@ pub fn run(cli: Cli) -> Result<()> {
                     print_prune_report(&commands::prune::scan(&cwd)?, as_json, "prune_scan");
                 }
             }
-            PruneCommand::Apply { request, host } => {
-                let outcome = commands::prune::apply(&cwd, &request, host)?;
+            PruneCommand::Apply {
+                request,
+                host,
+                standalone,
+            } => {
+                let outcome = if standalone {
+                    commands::prune::apply_standalone(&cwd, &request, host)?
+                } else {
+                    commands::prune::apply(&cwd, &request, host)?
+                };
                 println!("{}", json!({ "prune_apply": outcome }));
             }
             PruneCommand::Dismiss { identifier, actor } => {
