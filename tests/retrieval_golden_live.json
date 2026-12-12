@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Live-database retrieval golden set (task 174). Unlike tests/retrieval_golden.json, which scores a seeded hermetic fixture in CI, this file is scored against the memhub project database of the repository it is run in (this repo's own `.memhub/project.sqlite`, about 1,000 candidate rows including facts, decisions, tasks, ingested doc chunks and architecture sections). It is NOT run in CI: an A/B comparison is two back-to-back local runs of `memhub eval retrieval --golden tests/retrieval_golden_live.json --k 5 --json` on the same database, one on the old binary or settings and one on the new, then `memhub eval compare old.json new.json`. Matchers are case-insensitive substring checks against the hit's title and body. A `match` query passes when any top-K hit satisfies the primary answer or an `also_accept` entry; every match query's `notes` name the row that answers it, led by the primary answer: a doc chunk by its document (repo-relative path, or the document's title when the document is not in this repository) and section heading, any other row by type and id. A `kind: empty` probe asks about a topic no row covers and passes when no hit clears the relevance floor (low-confidence fallback hits are tolerated). Id prefixes: `seed-NN` real agent recall queries taken verbatim from this repo's session history (`seed-01` to `seed-34` from MCP recall calls, NN being the position in the original list, seed 13 omitted because no row stores an Orch plan; `seed-35` to `seed-58`, added 2026-10-11 by task 197, from CLI `memhub recall` calls and later sessions, `seed-48` being an empty probe); `kw-` keyword bags; `semantic-` natural-language paraphrases; `two-` two-part questions (every row answering either part is accepted); `vm-` vocabulary-mismatch queries written the way an agent would ask without knowing the stored wording, sharing no whole word of four or more letters with the title of any row named in their notes; `doc-` queries answered by an ingested doc chunk (pinned with a body needle unique to that chunk); `arch-` queries answered by a section of the architecture narrative; `empty-` and `near-` empty probes (`near-` ones are adjacent to topics memhub does cover). Fact, decision, task and architecture-section ids in `notes` refer to this repo's own database as of 2026-10-10 (2026-10-11 for `seed-35` to `seed-58`) (doc chunks are named by document and heading because chunk ids change on every re-ingest); the matchers, not the ids, decide pass or fail, so the set survives id shifts but a row edit or removal can invalidate a query. Numbers from this set are not comparable to the hermetic baseline (memhub fact retrieval.live-eval-not-comparable) and many queries are expected to fail under current settings: that headroom is the point. Every query's two `variants` were rewritten on 2026-10-11 (task 197) by writers that saw only the query text, with no repository access and no answers: a keyword form (a question form for queries that are already keyword bags) plus a sentence worded like the start of an answer that leaves the unknown part generic. About one query in six of each id prefix (sorted by id, every 6th starting at the 4th) is held out in tests/retrieval_golden_holdout.json; see that file for how to use it.",
+  "description": "Live-database retrieval golden set (task 174). Unlike tests/retrieval_golden.json, which scores a seeded hermetic fixture in CI, this file is scored against the memhub project database of the repository it is run in (this repo's own `.memhub/project.sqlite`, about 1,000 candidate rows including facts, decisions, tasks, ingested doc chunks and architecture sections). It is NOT run in CI: an A/B comparison is two back-to-back local runs of `memhub eval retrieval --golden tests/retrieval_golden_live.json --k 5 --json` on the same database, one on the old binary or settings and one on the new, then `memhub eval compare old.json new.json`. Matchers are case-insensitive substring checks against the hit's title and body. A `match` query passes when any top-K hit satisfies the primary answer or an `also_accept` entry; every match query's `notes` name the row that answers it, led by the primary answer: a doc chunk by document and heading, an architecture section by heading, other rows by type and id. A `kind: empty` probe asks about a topic no row covers and passes only when recall returns no hits; near-topic probes are reported separately. Id prefixes: `seed-NN` real agent recall queries taken verbatim from this repo's session history (`seed-01` to `seed-34` from MCP recall calls, NN being the position in the original list, seed 13 omitted because no row stores an Orch plan; `seed-35` to `seed-58`, added 2026-10-11 by task 197, from CLI `memhub recall` calls and later sessions, `seed-48` now labeled `near-seed-48`); `kw-` keyword bags; `semantic-` natural-language paraphrases; `two-` two-part questions (every row answering either part is accepted); `vm-` vocabulary-mismatch queries written the way an agent would ask without knowing the stored wording, sharing no whole word of four or more letters with the title of any row named in their notes; `doc-` queries answered by an ingested doc chunk (pinned with a body needle unique to that chunk); `arch-` questions about the architecture, including topics now documented in other sources; `empty-` and `near-` empty probes (`near-` ones are adjacent to topics memhub does cover). Fact, decision and task ids in `notes` refer to this repo's own database when labeled (document and architecture section ids can change on refresh); the matchers, not the ids, decide pass or fail, so the set survives id shifts but a row edit or removal can invalidate a query. Numbers from this set are not comparable to the hermetic baseline (memhub fact retrieval.live-eval-not-comparable) and many queries are expected to fail under current settings: that headroom is the point. Every query's two `variants` were rewritten on 2026-10-11 (task 197) by writers that saw only the query text, with no repository access and no answers: a keyword form (a question form for queries that are already keyword bags) plus a sentence worded like the start of an answer that leaves the unknown part generic. About one query in six of each id prefix (sorted by id, every 6th starting at the 4th) is held out in tests/retrieval_golden_holdout.json; see that file for how to use it.",
   "queries": [
     {
       "id": "seed-01",
@@ -234,10 +234,10 @@
         {
           "source_type": "arch_section",
           "title_contains": [
-            "Key Subsystems"
+            "Project-memory retrieval"
           ],
           "body_contains": [
-            "state narrative is not indexed"
+            "state is not indexed"
           ]
         },
         {
@@ -250,7 +250,7 @@
           ]
         }
       ],
-      "notes": "answer: decision 190; also: arch_section 6, docs/reference/operations.md > Retrieval. category: seed"
+      "notes": "answer: decision 190; also: arch_section Project-memory retrieval, docs/reference/operations.md > Retrieval. category: seed"
     },
     {
       "id": "seed-09",
@@ -508,19 +508,19 @@
       "kind": "match",
       "source_type": "fact",
       "title_contains": [
-        "retrieval.min_rerank_score-calibration"
+        "retrieval.rerank-cutoff-calibration"
       ],
       "body_contains": [],
       "also_accept": [
         {
           "source_type": "decision",
           "title_contains": [
-            "Retire min_vector_score;"
+            "Recall's default rerank cutoff"
           ],
           "body_contains": []
         }
       ],
-      "notes": "answer: fact 6; also: decision 71. category: seed, two-part"
+      "notes": "answer: fact 105; also: decision 240 (current calibration for the replacement cutoff). category: seed, two-part"
     },
     {
       "id": "seed-21",
@@ -798,37 +798,15 @@
         "When no candidate clears the rerank floor, recall returns a specific result."
       ],
       "kind": "match",
-      "source_type": "decision",
+      "source_type": "doc_chunk",
       "title_contains": [
-        "Recall returns top-3"
+        " > Retrieval"
       ],
-      "body_contains": [],
-      "also_accept": [
-        {
-          "source_type": "doc_chunk",
-          "title_contains": [
-            " > Retrieval"
-          ],
-          "body_contains": [
-            "Low-confidence fallback (issue #225)"
-          ]
-        },
-        {
-          "source_type": "task",
-          "title_contains": [
-            "Emit a warning when"
-          ],
-          "body_contains": []
-        },
-        {
-          "source_type": "task",
-          "title_contains": [
-            "Fix hybrid recall returning"
-          ],
-          "body_contains": []
-        }
+      "body_contains": [
+        "the response is empty",
+        "rerank_cutoff_dropped_all"
       ],
-      "notes": "answer: decision 186; also: docs/reference/operations.md > Retrieval, task 144, task 152. category: seed"
+      "notes": "answer: docs/reference/operations.md > Retrieval (cutoff warning). category: seed"
     },
     {
       "id": "seed-33",
@@ -1971,14 +1949,14 @@
         {
           "source_type": "arch_section",
           "title_contains": [
-            "Supersession"
+            "Write trust and host workflow"
           ],
           "body_contains": [
-            "superseded_penalty"
+            "replacement link and retrieval demotion"
           ]
         }
       ],
-      "notes": "answer: decision 145; also: arch_section 11. category: paraphrase"
+      "notes": "answer: decision 145; also: arch_section Write trust and host workflow. category: paraphrase"
     },
     {
       "id": "semantic-os-agnostic",
@@ -2086,7 +2064,8 @@
         "Machine-wide upgrade"
       ],
       "body_contains": [
-        "Run it **from the memhub source repo**"
+        "from the memhub",
+        "source repo**; it errors elsewhere"
       ],
       "also_accept": [
         {
@@ -2149,19 +2128,19 @@
         {
           "source_type": "fact",
           "title_contains": [
-            "retrieval.min_rerank_score-calibration"
+            "retrieval.rerank-cutoff-calibration"
           ],
           "body_contains": []
         },
         {
           "source_type": "decision",
           "title_contains": [
-            "Retire min_vector_score;"
+            "Recall's default rerank cutoff"
           ],
           "body_contains": []
         }
       ],
-      "notes": "answer: decision 36; also: fact 6, decision 71. category: two-part"
+      "notes": "answer: decision 36; also: fact 105, decision 240. category: two-part"
     },
     {
       "id": "two-hook-size-and-agents",
@@ -2526,19 +2505,19 @@
       "kind": "match",
       "source_type": "decision",
       "title_contains": [
-        "Retire min_vector_score;"
+        "Recall's default rerank cutoff"
       ],
       "body_contains": [],
       "also_accept": [
         {
           "source_type": "fact",
           "title_contains": [
-            "retrieval.min_rerank_score-calibration"
+            "retrieval.rerank-cutoff-calibration"
           ],
           "body_contains": []
         }
       ],
-      "notes": "answer: decision 71; also: fact 6. category: vocabulary mismatch"
+      "notes": "answer: decision 240; also: fact 105. category: vocabulary mismatch"
     },
     {
       "id": "vm-long-question-nothing",
@@ -2674,23 +2653,12 @@
         "An entry the updater added and the user removed does or does not come back on the next upgrade, per a specific rule."
       ],
       "kind": "match",
-      "source_type": "arch_section",
+      "source_type": "decision",
       "title_contains": [
-        "Key Subsystems"
+        "The session-start hook is"
       ],
-      "body_contains": [
-        "never re-adds an entry the user"
-      ],
-      "also_accept": [
-        {
-          "source_type": "decision",
-          "title_contains": [
-            "The session-start hook is"
-          ],
-          "body_contains": []
-        }
-      ],
-      "notes": "answer: arch_section 6; also: decision 203. category: vocabulary mismatch"
+      "body_contains": [],
+      "notes": "answer: decision 203. category: vocabulary mismatch"
     },
     {
       "id": "vm-pasted-spec-only-on-topic",
@@ -2853,7 +2821,8 @@
             "Machine-wide upgrade"
           ],
           "body_contains": [
-            "one dependable command"
+            "updates the binary",
+            "each known repo DB"
           ]
         }
       ],
@@ -2889,18 +2858,7 @@
         "Keep OpenCode runtime"
       ],
       "body_contains": [],
-      "also_accept": [
-        {
-          "source_type": "arch_section",
-          "title_contains": [
-            "Key Subsystems"
-          ],
-          "body_contains": [
-            "Session notes may carry optional structured OpenCode runtime provenance"
-          ]
-        }
-      ],
-      "notes": "answer: decision 183; also: arch_section 6. category: vocabulary mismatch"
+      "notes": "answer: decision 183. category: vocabulary mismatch"
     },
     {
       "id": "vm-squash-server-error-in-main",
@@ -3188,7 +3146,9 @@
         " > Retrieval"
       ],
       "body_contains": [
-        "three of the keyword-bag matches"
+        "36",
+        "three keyword-bag",
+        "weak leads"
       ],
       "notes": "answer: docs/reference/operations.md > Retrieval. category: doc chunk"
     },
@@ -3478,12 +3438,12 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Stack and Versions"
+        "Stack and layout"
       ],
       "body_contains": [
-        "`clap` for CLI parsing"
+        "clap CLI"
       ],
-      "notes": "answer: arch_section 2. category: architecture section"
+      "notes": "answer: arch_section Stack and layout. category: architecture section"
     },
     {
       "id": "arch-hook-source-location",
@@ -3493,14 +3453,14 @@
         "The hidden session-start hook command lives at a specific location in the source tree."
       ],
       "kind": "match",
-      "source_type": "arch_section",
+      "source_type": "task",
       "title_contains": [
-        "Layout"
+        "hook.rs module"
       ],
       "body_contains": [
-        "`hook.rs` holds the hidden"
+        "src/commands/hook.rs"
       ],
-      "notes": "answer: arch_section 4. category: architecture section"
+      "notes": "answer: task 193; also: task 189 (both name the source path). category: architecture section"
     },
     {
       "id": "arch-recall-readonly-invariant",
@@ -3510,21 +3470,12 @@
         "A specific guardrail states that recall and eval never write to the database."
       ],
       "kind": "match",
-      "source_type": "arch_section",
+      "source_type": "decision",
       "title_contains": [
-        "Security Invariants"
+        "memhub recall is read-only"
       ],
-      "body_contains": [
-        "Recall and eval retrieval are read-only"
-      ],
+      "body_contains": [],
       "also_accept": [
-        {
-          "source_type": "decision",
-          "title_contains": [
-            "memhub recall is read-only"
-          ],
-          "body_contains": []
-        },
         {
           "source_type": "decision",
           "title_contains": [
@@ -3533,7 +3484,7 @@
           "body_contains": []
         }
       ],
-      "notes": "answer: arch_section 7; also: decision 48, decision 51. category: architecture section"
+      "notes": "answer: decision 48; also: decision 51 (no writes_log entry, distinct from maintenance on open). category: architecture section"
     },
     {
       "id": "arch-confidence-decay-status",
@@ -3545,12 +3496,13 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Known Gaps"
+        "Transfer, archival and verification"
       ],
       "body_contains": [
-        "Continuous confidence decay"
+        "Continuous confidence decay",
+        "outside this delivered contract"
       ],
-      "notes": "answer: arch_section 8. category: architecture section"
+      "notes": "answer: arch_section Transfer, archival and verification. category: architecture section"
     },
     {
       "id": "arch-global-accept-replay-safe",
@@ -3562,21 +3514,34 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Machine-global memory"
+        "Documents and machine-global memory"
       ],
       "body_contains": [
-        "idempotency marker"
+        "receipt commit together",
+        "fingerprint"
       ],
       "also_accept": [
         {
+          "source_type": "doc_chunk",
+          "title_contains": [
+            "Machine-global memory"
+          ],
+          "body_contains": [
+            "receipt in the same transaction",
+            "original proposal"
+          ]
+        },
+        {
           "source_type": "decision",
           "title_contains": [
-            "Global pending-write"
+            "Global pending-write accept is replay-safe"
           ],
-          "body_contains": []
+          "body_contains": [
+            "SAME global-store transaction"
+          ]
         }
       ],
-      "notes": "answer: arch_section 10; also: decision 99. category: architecture section"
+      "notes": "answer: arch_section Documents and machine-global memory; also: docs/reference/operations.md > Machine-global memory, decision 99 (original atomic marker). category: architecture section"
     },
     {
       "id": "arch-superseded-demotion-stack",
@@ -3586,23 +3551,24 @@
         "The superseded penalty combines with the stale penalty in recall in a specific way."
       ],
       "kind": "match",
-      "source_type": "arch_section",
+      "source_type": "decision",
       "title_contains": [
-        "Supersession"
+        "Staleness is informational in recall"
       ],
-      "body_contains": [
-        "superseded_penalty"
-      ],
+      "body_contains": [],
       "also_accept": [
         {
-          "source_type": "decision",
+          "source_type": "doc_chunk",
           "title_contains": [
-            "Wave 3 Lifecycle rulings"
+            " > Retrieval"
           ],
-          "body_contains": []
+          "body_contains": [
+            "Staleness alone does not exclude or demote facts",
+            "stale_penalty"
+          ]
         }
       ],
-      "notes": "answer: arch_section 11; also: decision 145. category: architecture section"
+      "notes": "answer: decision 236; also: docs/reference/operations.md > Retrieval > Retrieval modes and configuration (no stale penalty). category: architecture section"
     },
     {
       "id": "arch-source-of-truth",
@@ -3617,9 +3583,10 @@
         "Purpose"
       ],
       "body_contains": [
-        "source of truth"
+        "SQLite DB is authoritative",
+        "generated local view"
       ],
-      "notes": "answer: arch_section 1. category: architecture section"
+      "notes": "answer: arch_section Purpose. category: architecture section"
     },
     {
       "id": "arch-ci-lanes",
@@ -3631,10 +3598,11 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Layout"
+        "Transfer, archival and verification"
       ],
       "body_contains": [
-        "ubuntu `fmt --check`"
+        "CI requires formatting/Clippy",
+        "macOS metrics lane"
       ],
       "also_accept": [
         {
@@ -3645,7 +3613,7 @@
           "body_contains": []
         }
       ],
-      "notes": "answer: arch_section 4; also: fact 32. category: architecture section"
+      "notes": "answer: arch_section Transfer, archival and verification; also: fact 32. category: architecture section"
     },
     {
       "id": "arch-mcp-doc-add-confinement",
@@ -3657,10 +3625,11 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Security Invariants"
+        "Documents and machine-global memory"
       ],
       "body_contains": [
-        "confines agent-supplied paths"
+        "MCP ingestion confines paths",
+        "configured allowed directories"
       ],
       "also_accept": [
         {
@@ -3671,7 +3640,7 @@
           "body_contains": []
         }
       ],
-      "notes": "answer: arch_section 7; also: decision 139. category: architecture section"
+      "notes": "answer: arch_section Documents and machine-global memory; also: decision 139. category: architecture section"
     },
     {
       "id": "arch-project-md-drop-order",
@@ -3681,12 +3650,13 @@
         "When PROJECT.md is over its byte budget, a specific part is dropped first."
       ],
       "kind": "match",
-      "source_type": "arch_section",
+      "source_type": "doc_chunk",
       "title_contains": [
-        "Key Subsystems"
+        " > Retrieval"
       ],
       "body_contains": [
-        "render drops the Token Accounting section"
+        "render removes the lowest-value content first",
+        "Token Accounting"
       ],
       "also_accept": [
         {
@@ -3697,7 +3667,7 @@
           "body_contains": []
         }
       ],
-      "notes": "answer: arch_section 6; also: decision 202. category: architecture section"
+      "notes": "answer: docs/reference/operations.md > Retrieval (PROJECT.md shape); also: decision 202. category: architecture section"
     },
     {
       "id": "arch-bundled-models",
@@ -3709,10 +3679,11 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Stack and Versions"
+        "Stack and layout"
       ],
       "body_contains": [
-        "ms-marco-MiniLM-L-6-v2"
+        "BGE-small",
+        "ms-marco-MiniLM"
       ],
       "also_accept": [
         {
@@ -3730,7 +3701,7 @@
           "body_contains": []
         }
       ],
-      "notes": "answer: arch_section 2; also: decision 68, decision 23. category: architecture section"
+      "notes": "answer: arch_section Stack and layout; also: decision 68, decision 23. category: architecture section"
     },
     {
       "id": "arch-global-store-export",
@@ -3740,14 +3711,15 @@
         "The machine-global store is or is not included in memhub export."
       ],
       "kind": "match",
-      "source_type": "arch_section",
+      "source_type": "doc_chunk",
       "title_contains": [
         "Machine-global memory"
       ],
       "body_contains": [
-        "per-machine and is not"
+        "Global memory is",
+        "**not** exported by `memhub export`"
       ],
-      "notes": "answer: arch_section 10. category: architecture section"
+      "notes": "answer: docs/reference/operations.md > Machine-global memory. category: architecture section"
     },
     {
       "id": "empty-graphql-federation",
@@ -4028,28 +4000,34 @@
       "kind": "match",
       "source_type": "decision",
       "title_contains": [
-        "Recall returns top-3 low_confidence hits"
+        "Recall returns compact hits"
       ],
-      "body_contains": [],
+      "body_contains": [
+        "one nonsense cutoff"
+      ],
       "also_accept": [
         {
-          "source_type": "decision",
+          "source_type": "doc_chunk",
           "title_contains": [
-            "Default-included doc chunks are never used as low-confidence"
+            " > Retrieval"
           ],
-          "body_contains": []
+          "body_contains": [
+            "the response is empty",
+            "rerank_cutoff_dropped_all"
+          ]
         },
         {
           "source_type": "doc_chunk",
           "title_contains": [
-            "operations reference"
+            " > Retrieval"
           ],
           "body_contains": [
-            "Low-confidence fallback"
+            "Each hit is compact",
+            "memhub recall --json"
           ]
         }
       ],
-      "notes": "answer: decision 186; also: decision 189, docs/reference/operations.md > Retrieval (\"Low-confidence fallback\"). category: seed, keyword"
+      "notes": "answer: decision 235; also: docs/reference/operations.md > Retrieval (cutoff warning), docs/reference/operations.md > Retrieval (compact hit fields). category: seed, keyword"
     },
     {
       "id": "seed-42",
@@ -4425,14 +4403,16 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Supersession"
+        "Project-memory retrieval"
       ],
-      "body_contains": [],
+      "body_contains": [
+        "Stale facts remain returned and flagged"
+      ],
       "also_accept": [
         {
           "source_type": "decision",
           "title_contains": [
-            "Recall staleness filtering applies to fact freshness"
+            "Staleness is informational in recall"
           ],
           "body_contains": []
         },
@@ -4453,19 +4433,24 @@
         {
           "source_type": "arch_section",
           "title_contains": [
-            "Document Ingestion"
+            "Write trust and host workflow"
           ],
-          "body_contains": []
+          "body_contains": [
+            "replacement link and retrieval demotion"
+          ]
         },
         {
           "source_type": "arch_section",
           "title_contains": [
-            "Machine-global memory"
+            "Documents and machine-global memory"
           ],
-          "body_contains": []
+          "body_contains": [
+            "docs join default recall",
+            "controls recall inclusion"
+          ]
         }
       ],
-      "notes": "answer: arch_section 11 (Supersession); also: decision 55, decision 90, decision 92, arch_section 9, arch_section 10. category: seed, two-part"
+      "notes": "answer: arch_section Project-memory retrieval; also: decision 236, decision 90, decision 92, arch_section Write trust and host workflow, arch_section Documents and machine-global memory. category: seed, two-part"
     }
   ]
 }
