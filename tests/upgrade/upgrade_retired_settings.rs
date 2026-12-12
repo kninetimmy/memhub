@@ -14,10 +14,9 @@ use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 
 fn memhub(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    let (mut child, _active) = crate::support::upgrade_test_command(args);
+    let (mut child, _active) = crate::support::upgrade_test_command(cwd, args);
     child
         .args(args)
-        .current_dir(cwd)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("CARGO_HOME", home.join(".cargo"))
@@ -58,10 +57,9 @@ fn write(repo: &Path, raw: &str) {
     std::fs::write(config(repo), raw).expect("write config");
 }
 
-/// `memhub upgrade <phase>` over `repos`; `--finish` runs from a scratch
-/// dir, `--dry-run` from the source repo as upgrade requires.
+/// `memhub upgrade <phase>` over `repos` from a disposable source directory.
 fn upgrade(home: &Path, phase: &str, repos: &[&Path], json: bool) -> String {
-    let work = tempdir().expect("work dir");
+    let source = crate::support::upgrade_source();
     let mut args = vec!["upgrade", phase, "--no-gc", "--no-hooks"];
     if json {
         args.push("--json");
@@ -71,12 +69,7 @@ fn upgrade(home: &Path, phase: &str, repos: &[&Path], json: bool) -> String {
         args.push("--also");
         args.push(r);
     }
-    let cwd = if phase == "--dry-run" {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-    } else {
-        work.path()
-    };
-    ok(cwd, home, &args)
+    ok(source.path(), home, &args)
 }
 
 fn json(stdout: &str) -> Value {

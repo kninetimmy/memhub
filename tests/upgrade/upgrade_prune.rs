@@ -13,7 +13,7 @@ use tempfile::TempDir;
 struct Fixture {
     temp: TempDir,
     home: PathBuf,
-    source: PathBuf,
+    source: TempDir,
 }
 
 impl Fixture {
@@ -24,22 +24,14 @@ impl Fixture {
         for dir in ["tmp", "appdata", "localappdata", ".cargo"] {
             fs::create_dir(home.join(dir)).unwrap();
         }
-        let source = temp.path().join("source");
-        fs::create_dir(&source).unwrap();
-        // Dry-run validates the source manifest but never builds or installs.
-        fs::write(
-            source.join("Cargo.toml"),
-            "[package]\nname = \"memhub\"\nversion = \"0.0.0\"\n",
-        )
-        .unwrap();
+        let source = crate::support::upgrade_source();
         Self { temp, home, source }
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        let (mut child, _active) = crate::support::upgrade_test_command(args);
+        let (mut child, _active) = crate::support::upgrade_test_command(cwd, args);
         child
             .args(args)
-            .current_dir(cwd)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("CARGO_HOME", self.home.join(".cargo"))
@@ -84,7 +76,7 @@ impl Fixture {
     fn upgrade(&self, phase: &str, flags: &[&str]) -> Output {
         let mut args = vec!["upgrade", phase, "--no-gc", "--no-skills", "--no-hooks"];
         args.extend_from_slice(flags);
-        self.run(&self.source, &args)
+        self.run(self.source.path(), &args)
     }
 
     fn upgrade_ok(&self, phase: &str, flags: &[&str]) -> String {

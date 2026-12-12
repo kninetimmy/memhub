@@ -90,11 +90,30 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// Isolate PATH for a read-only upgrade preview or ordinary CLI call.
-pub fn upgrade_child() -> Command {
+/// Dry runs validate the package name but never build or install.
+pub fn upgrade_source() -> tempfile::TempDir {
+    let source = tempfile::tempdir().expect("upgrade source");
+    std::fs::write(
+        source.path().join("Cargo.toml"),
+        "[package]\nname = \"memhub\"\nversion = \"0.0.0\"\n",
+    )
+    .expect("write upgrade source manifest");
+    source
+}
+
+/// Upgrade includes its working directory even with a disposable HOME.
+pub fn upgrade_child(cwd: &Path) -> Command {
+    assert_ne!(
+        cwd.canonicalize().expect("resolve test working directory"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .expect("resolve developer checkout"),
+        "use a disposable source directory, not the developer checkout"
+    );
     let binary = Path::new(env!("CARGO_BIN_EXE_memhub"));
     let mut child = Command::new(binary);
     child
+        .current_dir(cwd)
         .env("PATH", binary.parent().unwrap())
         .env("PATHEXT", ".exe");
     child
@@ -103,8 +122,8 @@ pub fn upgrade_child() -> Command {
 /// Phase-only tests run Cargo's test binary as the build and a separate,
 /// disposable copy as the installed executable. Retain the returned dir
 /// guard until the command finishes.
-pub fn upgrade_test_command(args: &[&str]) -> (Command, Option<tempfile::TempDir>) {
-    let mut child = upgrade_child();
+pub fn upgrade_test_command(cwd: &Path, args: &[&str]) -> (Command, Option<tempfile::TempDir>) {
+    let mut child = upgrade_child(cwd);
     let active = args.contains(&"--finish").then(|| {
         static SHA256: OnceLock<String> = OnceLock::new();
         let built = Path::new(env!("CARGO_BIN_EXE_memhub"));
