@@ -1,3 +1,5 @@
+mod global_accept;
+
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -280,7 +282,7 @@ pub fn accept(
     // the subsequent repo-side status update fails the proposal simply
     // stays `pending` rather than being lost. Re-accepting is then
     // safe because the global write commits an idempotency marker in
-    // the same transaction (see `write_durable_global`) — a replay
+    // the same transaction (see `global_accept::write`) — a replay
     // returns the already-written row instead of duplicating it.
     let target_global = payload.get("target").and_then(Value::as_str) == Some("global");
 
@@ -298,13 +300,11 @@ pub fn accept(
     let mut fact_similarity_warning = None;
     let mut correction_source = None;
     let (durable_id, durable_table) = if target_global {
-        write_durable_global(
+        global_accept::write(
             &config,
             &repo_root,
-            id,
-            &pending.kind,
+            &pending,
             &payload,
-            &pending.rationale,
             &derived_source,
             actor,
         )?
@@ -662,136 +662,6 @@ fn parse_decision_id(id: i64, field: &str, raw: &str) -> Result<i64> {
             "pending write {id}: decision supersede '{field}' must be a numeric id, got '{raw}'"
         ))
     })
-}
-
-/// Durable write for a `target: "global"` pending write. Runs in the
-/// global DB's own transaction (committed here) so the repo-side
-/// status update can follow. Requires the accepting repo to still
-/// have `[global] enabled` — accepting a global proposal is itself a
-/// machine-global write and obeys the same per-repo gate.
-#[allow(clippy::too_many_arguments)]
-fn write_durable_global(
-    config: &crate::config::ProjectConfig,
-    repo_root: &Path,
-    pending_id: i64,
-    kind: &str,
-    payload: &Value,
-    rationale: &str,
-    derived_source: &str,
-    actor: &str,
-) -> Result<(i64, &'static str)> {
-    crate::commands::global::ensure_enabled(config)?;
-    let mode = config.retrieval.mode;
-    let mut g = db::open_global()?;
-    let gtx = g.conn.transaction()?;
-
-    // Replay guard. A `(repo_key, pending_id)` marker is committed in
-    // THIS transaction alongside the durable write below, so if a prior
-    // accept committed the global side but lost the repo-side status
-    // flip (crash / repo-DB I/O error in the cross-DB window), the
-    // proposal is still `pending` and gets re-accepted. Without this,
-    // re-accepting a global *decision* would insert a second global row
-    // (facts are protected by key upsert; decisions have no natural
-    // key) and a bad global write poisons every repo. On a hit we
-    // return the already-written row and let the caller retry only the
-    // repo-side update.
-    let repo_key = crate::db::registry::canonical(repo_root);
-    if let Some((table_str, durable_id)) = gtx
-        .query_row(
-            "SELECT durable_table, durable_id
-             FROM global_accept_markers
-             WHERE repo_key = ?1 AND pending_id = ?2",
-            params![repo_key, pending_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .optional()?
-    {
-        return Ok((durable_id, static_durable_table(&table_str)?));
-    }
-
-    let (durable_id, durable_table): (i64, &'static str) = match kind {
-        "fact" => {
-            let key = payload
-                .get("key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| missing_payload_field(pending_id, "key"))?;
-            let value = payload
-                .get("value")
-                .and_then(Value::as_str)
-                .ok_or_else(|| missing_payload_field(pending_id, "value"))?;
-            // Optional, unenforced tag staged by `propose_fact` (issue
-            // #97). Named `fact_kind` to avoid shadowing this function's
-            // own `kind: &str` pending-write-kind parameter.
-            let fact_kind = payload.get("kind").and_then(Value::as_str);
-            let (fact_id, _) = fact::add_with_kind_in_tx(
-                &gtx,
-                key,
-                value,
-                fact_kind,
-                derived_source,
-                actor,
-                mode,
-            )?;
-            (fact_id, "facts")
-        }
-        "decision" => {
-            let title = payload
-                .get("title")
-                .and_then(Value::as_str)
-                .ok_or_else(|| missing_payload_field(pending_id, "title"))?;
-            let decision_id = decision::add_with_decided_at_in_tx(
-                &gtx,
-                title,
-                rationale,
-                None,
-                None,
-                derived_source,
-                actor,
-                mode,
-            )?;
-            (decision_id, "decisions")
-        }
-        other => {
-            return Err(MemhubError::InvalidInput(format!(
-                "pending write {pending_id} has unknown kind '{other}'"
-            )));
-        }
-    };
-
-    // Idempotency marker, committed atomically with the durable row
-    // above. After this commit a replayed accept takes the early
-    // return at the top of this function instead of writing again.
-    gtx.execute(
-        "INSERT INTO global_accept_markers
-            (repo_key, pending_id, durable_table, durable_id)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![repo_key, pending_id, durable_table, durable_id],
-    )?;
-
-    db::log_write(
-        &gtx,
-        actor,
-        durable_table,
-        Some(durable_id),
-        "promote",
-        &format!("accept pending_write:{pending_id} → global"),
-    )?;
-    gtx.commit()?;
-    Ok((durable_id, durable_table))
-}
-
-/// Map a marker's stored `durable_table` string back to the
-/// `&'static str` the accept path returns. Only `facts`/`decisions`
-/// are ever written as global durable rows, so anything else is a
-/// corrupt marker.
-fn static_durable_table(name: &str) -> Result<&'static str> {
-    match name {
-        "facts" => Ok("facts"),
-        "decisions" => Ok("decisions"),
-        other => Err(MemhubError::InvalidInput(format!(
-            "global accept marker has unrecognized durable_table '{other}'"
-        ))),
-    }
 }
 
 /// Compose the durable `source` value for a pending write being accepted.

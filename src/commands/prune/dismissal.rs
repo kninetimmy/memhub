@@ -37,7 +37,7 @@ pub fn dismiss(start: &Path, id: &str, actor: &str) -> Result<()> {
 fn dismiss_in(ctx: &mut db::ProjectContext, id: &str, actor: &str) -> Result<()> {
     let (candidate, warning) = {
         let snapshot = ctx.conn.transaction()?;
-        schema_has_dismissals(&snapshot)?;
+        schema_has_dismissals(&snapshot, "dismiss cannot write")?;
         prepare(&snapshot, &ctx.paths, &ctx.config, id)?
     };
     let not_current = || {
@@ -52,7 +52,7 @@ fn dismiss_in(ctx: &mut db::ProjectContext, id: &str, actor: &str) -> Result<()>
     let tx = ctx
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let has_dismissals = schema_has_dismissals(&tx)?;
+    let has_dismissals = schema_has_dismissals(&tx, "dismiss cannot write")?;
     if !candidate.is_current(&tx, &ctx.paths, &ctx.config, id)? {
         return Err(not_current());
     }
@@ -89,18 +89,6 @@ pub(super) fn record(tx: &rusqlite::Transaction<'_>, id: &str, actor: &str) -> R
         )?;
     }
     Ok(())
-}
-
-fn schema_has_dismissals(conn: &Connection) -> Result<bool> {
-    let schema = db::ledger_schema(conn)?;
-    match schema.as_deref() {
-        Some(db::PRUNE_DISMISSALS_MIGRATION | db::DOCUMENT_FORMER_ROOT_MIGRATION) => Ok(true),
-        Some(db::MEMORY_LIFECYCLE_MIGRATION) => Ok(false),
-        _ => Err(MemhubError::InvalidInput(format!(
-            "prune dismiss cannot write schema {}; run `memhub upgrade` and try again",
-            schema.as_deref().unwrap_or("(unknown)")
-        ))),
-    }
 }
 
 fn find(

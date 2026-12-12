@@ -249,23 +249,29 @@ pub(super) fn scan_paths(paths: &ProjectPaths) -> Result<Report> {
     scan_readonly_paths(paths, None)
 }
 
+// Scanning and dismissing use the same candidate columns. Schema 0026
+// predates dismissals; only a confirmed write may migrate that database.
+fn schema_has_dismissals(conn: &Connection, operation: &str) -> Result<bool> {
+    let schema = db::ledger_schema(conn)?;
+    match schema.as_deref() {
+        Some(
+            db::PRUNE_DISMISSALS_MIGRATION
+            | db::DOCUMENT_FORMER_ROOT_MIGRATION
+            | db::GLOBAL_ACCEPT_IDENTITY_MIGRATION,
+        ) => Ok(true),
+        Some(db::MEMORY_LIFECYCLE_MIGRATION) => Ok(false),
+        _ => Err(MemhubError::InvalidInput(format!(
+            "prune {operation} schema {}; run `memhub upgrade` and try again",
+            schema.as_deref().unwrap_or("(unknown)")
+        ))),
+    }
+}
+
 fn scan_readonly_paths(paths: &ProjectPaths, old: Option<(&str, i64)>) -> Result<Report> {
     let config = scan_config(paths)?;
     let mut conn = Connection::open_with_flags(&paths.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = conn.transaction()?;
-    let schema = db::ledger_schema(&tx)?;
-    let has_dismissals = match schema.as_deref() {
-        Some(db::PRUNE_DISMISSALS_MIGRATION | db::DOCUMENT_FORMER_ROOT_MIGRATION) => true,
-        // 0026 already has all candidate columns; an older database just
-        // needs a maintained open before it can participate.
-        Some(db::MEMORY_LIFECYCLE_MIGRATION) => false,
-        _ => {
-            return Err(MemhubError::InvalidInput(format!(
-                "prune scan cannot read schema {}; run `memhub upgrade` and try again",
-                schema.as_deref().unwrap_or("(unknown)")
-            )));
-        }
-    };
+    let has_dismissals = schema_has_dismissals(&tx, "scan cannot read")?;
     scan_in(
         &tx,
         paths,

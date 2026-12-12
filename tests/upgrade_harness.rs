@@ -14,6 +14,8 @@ mod support;
 
 #[path = "upgrade/discover_outside_repo.rs"]
 mod discover_outside_repo;
+#[path = "upgrade/global_accept.rs"]
+mod global_accept;
 #[path = "upgrade/global_memory.rs"]
 mod global_memory;
 #[path = "upgrade/global_read_no_migrate.rs"]

@@ -1,10 +1,7 @@
 //! M9 machine-global memory end-to-end.
 //!
-//! All assertions live in ONE test so the `HOME` override (which
-//! redirects `~/.memhub/global.sqlite` into a tempdir) stays in one
-//! place. It takes `support::env_lock()` for the whole test — see
-//! `upgrade/support.rs` (Wave 5 U4, issue #90) — to stay isolated from
-//! sibling tests in this shared harness binary.
+//! Global tests share one guarded `HOME` override so they never use the
+//! developer's store or race sibling tests in the upgrade harness.
 
 use memhub::commands::{doc, fact, global, init, pending_write, review};
 use memhub::config::RetrievalMode;
@@ -44,19 +41,22 @@ fn has_scope(resp: &memhub::retrieval::RecallResponse, scope: &str) -> bool {
     resp.results.iter().any(|r| r.scope == scope)
 }
 
-#[test]
-fn machine_global_memory_end_to_end() {
-    // Held for the whole test (see module header and `upgrade/support.rs`).
-    let _env_guard = crate::support::env_lock();
-
+pub(super) fn isolated_home() -> (crate::support::EnvWriteGuard, tempfile::TempDir) {
+    let guard = crate::support::env_lock();
     let home = tempdir().expect("home tempdir");
+    // SAFETY: the guard excludes readers and restores both variables on drop.
     unsafe {
         std::env::set_var("HOME", home.path());
         // macOS/Linux read HOME first, but clear USERPROFILE so the
         // resolver can't pick up a stale Windows-style var.
         std::env::remove_var("USERPROFILE");
     }
+    (guard, home)
+}
 
+#[test]
+fn machine_global_memory_end_to_end() {
+    let (_env_guard, _home) = isolated_home();
     let repo_a = tempdir().expect("repo_a");
     let repo_b = tempdir().expect("repo_b");
     let repo_c = tempdir().expect("repo_c");

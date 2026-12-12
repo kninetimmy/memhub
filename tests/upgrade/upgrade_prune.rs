@@ -450,6 +450,7 @@ fn upgrade_prune_unavailable_legacy_and_nested_roots_do_not_migrate_or_scan_ance
     let nested = repo.join("uninitialized-child");
     fs::create_dir(&nested).unwrap();
     let conn = db(&repo);
+    crate::support::legacy_accept_markers(&conn);
     conn.execute_batch(
         "DROP TABLE prune_dismissals;
          ALTER TABLE projects DROP COLUMN former_document_root;
