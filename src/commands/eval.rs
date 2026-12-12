@@ -170,8 +170,8 @@ pub struct EvalSummary {
     /// `recall_at_k`, nothing here fails the eval run — it exists so a
     /// 10x latency regression is visible without a hard threshold to tune.
     pub warm_latency_p50_ms: f64,
-    /// The reason recall skipped the machine-global store (its schema
-    /// differs from this binary's), so the run scored without global rows.
+    /// The reason recall skipped the machine-global store, so the run
+    /// scored without global rows.
     /// `None` when the store was read or not enabled.
     pub global_store_skipped: Option<String>,
 }

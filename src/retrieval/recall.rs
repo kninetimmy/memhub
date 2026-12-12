@@ -295,11 +295,8 @@ pub struct RecallExplain {
 ///
 /// The global corpus is consulted only when `[global] enabled` is set,
 /// `~/.memhub/global.sqlite` exists, AND its migration ledger is at this
-/// binary's newest schema (a store whose ledger is older or newer than
-/// that, or cannot be read, is skipped with a `global_store_skipped`
-/// warning); otherwise the repo store alone is
-/// searched, as in the pre-M9 single-corpus path (the eval-regression
-/// guarantee for a query without variants).
+/// binary's newest schema. A non-SQLite file or a mismatched or unreadable
+/// ledger yields repo results with a `global_store_skipped` warning.
 ///
 /// Caller-written `variants` are extra phrasings of the same question: each
 /// is gathered like the main query and its own `rerank_candidate_pool` rows
@@ -387,23 +384,9 @@ pub fn recall_with(ctx: &db::ProjectContext, options: RecallOptions) -> Result<R
     let mut explain = repo.explain;
     let repo_excluded = repo.excluded;
 
-    // Never migrates the shared global store; one at another schema than
-    // this binary's is skipped with a `global_store_skipped` warning.
-    let gctx = if ctx.config.global.enabled {
-        db::open_global_unmigrated()?
-    } else {
-        None
-    };
-    let skipped = gctx.as_ref().and_then(db::global_schema_mismatch);
-    if let Some(reason) = skipped {
-        warnings.push(RecallWarning {
-            kind: "global_store_skipped".to_string(),
-            stale_count: 0,
-            total_count: 0,
-            reason,
-            fix: "run `memhub upgrade`".to_string(),
-        });
-    } else if let Some(gctx) = gctx {
+    if ctx.config.global.enabled
+        && let Some(gctx) = open_global_for_recall(&mut warnings)?
+    {
         let g = gather_scored(&gctx.conn, &resolved, scoring, &phrasings)?;
         for (merged, mut list) in per_phrasing.iter_mut().zip(g.per_phrasing) {
             for h in &mut list {
@@ -422,7 +405,7 @@ pub fn recall_with(ctx: &db::ProjectContext, options: RecallOptions) -> Result<R
         doc_chunk_total += g.doc_chunk_total;
         explain.accepted_only_excluded += g.explain.accepted_only_excluded;
         explain.superseded_demoted += g.explain.superseded_demoted;
-    } else if options.explain {
+    } else if options.explain && !ctx.config.global.enabled {
         // Diagnostic only: an unresolvable home dir must not fail a recall
         // that never needed the global store.
         explain.global_store_not_searched = matches!(db::global_store_exists(), Ok(true));
@@ -512,6 +495,40 @@ pub fn recall_with(ctx: &db::ProjectContext, options: RecallOptions) -> Result<R
         );
     }
     Ok(response)
+}
+
+/// SQLite can reject the file during connection setup, before the ledger
+/// check. Only that format error is recoverable here, not a failed lock.
+fn open_global_for_recall(warnings: &mut Vec<RecallWarning>) -> Result<Option<db::ProjectContext>> {
+    let (reason, fix) = match db::open_global_unmigrated() {
+        Ok(None) => return Ok(None),
+        Ok(Some(ctx)) => {
+            let Some(reason) = db::global_schema_mismatch(&ctx) else {
+                return Ok(Some(ctx));
+            };
+            (reason, "run `memhub upgrade`")
+        }
+        Err(MemhubError::Sqlite(err))
+            if err.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) =>
+        {
+            let fix = "Restore the global store from a backup or run \
+                       `memhub global disable` in this repo.";
+            let reason = format!(
+                "the machine-global store at {} is not a SQLite database. {fix}",
+                db::global_db_path()?.display()
+            );
+            (reason, fix)
+        }
+        Err(err) => return Err(err),
+    };
+    warnings.push(RecallWarning {
+        kind: "global_store_skipped".to_string(),
+        stale_count: 0,
+        total_count: 0,
+        reason,
+        fix: fix.to_string(),
+    });
+    Ok(None)
 }
 
 /// One stored row in full: what `get_row` returns for a compact recall hit.

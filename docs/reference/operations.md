@@ -1910,8 +1910,16 @@ cannot be read. When that schema differs from the binary's newest migration
 store: it returns the repo's rows only, with a `global_store_skipped`
 warning naming both schemas and `memhub upgrade`. `doc ls|show
 --global` fail with the same message, and `global status` reports the
-ledger's schema and the store's counts. `memhub eval retrieval` reports a
-skipped global store too: a "Global store skipped" line in the text output
+ledger's schema and the store's counts.
+
+If SQLite rejects `global.sqlite` as a non-database file, CLI and MCP
+`recall` still return repo results with a `global_store_skipped` warning.
+Restore the global store from a backup or run `memhub global disable` in
+this repo. Other errors opening the store, including a busy or locked
+database or an unresolved home directory, still fail recall.
+
+`memhub eval retrieval` also reports a skipped global store:
+a "Global store skipped" line in the text output
 and a `global_store_skipped` field in the JSON, both carrying the reason,
 so a score computed without global rows is never read as a global-inclusive
 one. `memhub upgrade` reads the same ledger for its `<global store>` row:

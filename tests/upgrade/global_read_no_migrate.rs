@@ -1,6 +1,6 @@
 //! Issue #353: commands that only read the machine-global store never
 //! migrate it, and recall skips (with a `global_store_skipped` warning) a
-//! store whose schema differs from this binary's.
+//! store that is not SQLite or whose schema differs from this binary's.
 //!
 //! Every memhub call here is a spawned child with `HOME` and `USERPROFILE`
 //! pointed at a tempdir, so the real `~/.memhub/global.sqlite` is never
@@ -146,9 +146,8 @@ fn scopes(results: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Recall (CLI + MCP) returns repo rows only, with a `global_store_skipped`
-/// warning naming `recorded`, the binary's head schema and `memhub upgrade`.
-fn assert_recall_skips(f: &Fixture, recorded: &str, head: &str) {
+/// Both surfaces return repo rows only and explain how to recover.
+fn assert_recall_skips(f: &Fixture, details: &[&str], remedy: &str) {
     for (surface, body) in [("cli", recall_json(f)), ("mcp", f.mcp_recall("widget"))] {
         let s = scopes(&body["results"]);
         assert!(
@@ -166,12 +165,16 @@ fn assert_recall_skips(f: &Fixture, recorded: &str, head: &str) {
             .find(|w| w["kind"] == "global_store_skipped")
             .unwrap_or_else(|| panic!("{surface}: no global_store_skipped warning: {body}"));
         let reason = warn["reason"].as_str().expect("reason");
-        for needle in [recorded, head, "memhub upgrade"] {
+        for needle in details.iter().copied().chain([remedy]) {
             assert!(
                 reason.contains(needle),
                 "{surface}: warning lacks {needle:?}: {reason}"
             );
         }
+        assert!(
+            warn["fix"].as_str().expect("fix").contains(remedy),
+            "{surface}: wrong fix: {warn}"
+        );
     }
 }
 
@@ -197,6 +200,20 @@ fn assert_doc_reads_refuse_and_status_reports(f: &Fixture, recorded: &str, head:
 }
 
 #[test]
+fn recall_skips_a_non_sqlite_global_file() {
+    let f = fixture();
+    let contents = b"not a SQLite database\n";
+    std::fs::write(f.global_db(), contents).expect("replace fixture store");
+
+    assert_recall_skips(
+        &f,
+        &["global.sqlite", "not a SQLite database"],
+        "memhub global disable",
+    );
+    assert_eq!(std::fs::read(f.global_db()).expect("read store"), contents);
+}
+
+#[test]
 fn global_reads_leave_an_older_store_untouched() {
     let f = fixture();
     let (head, _) = f.schema_state();
@@ -208,7 +225,7 @@ fn global_reads_leave_an_older_store_untouched() {
     let before = f.schema_state();
     assert_eq!(before.0, older);
 
-    assert_recall_skips(&f, &older, &head);
+    assert_recall_skips(&f, &[&older, &head], "memhub upgrade");
     assert_doc_reads_refuse_and_status_reports(&f, &older, &head);
     assert_eq!(f.schema_state(), before, "a read migrated the older store");
 
@@ -244,7 +261,7 @@ fn global_reads_leave_a_newer_store_untouched() {
     }
     let before = f.schema_state();
 
-    assert_recall_skips(&f, newer, &head);
+    assert_recall_skips(&f, &[newer, &head], "memhub upgrade");
     assert_doc_reads_refuse_and_status_reports(&f, newer, &head);
     assert_eq!(f.schema_state(), before, "a read touched the newer store");
 
@@ -305,7 +322,7 @@ fn global_reads_skip_a_store_whose_ledger_cannot_be_read() {
             .expect("drop ledger");
     }
 
-    assert_recall_skips(&f, "could not be read", &head);
+    assert_recall_skips(&f, &["could not be read", &head], "memhub upgrade");
     for args in [
         &["doc", "ls", "--global"][..],
         &["doc", "show", "--global", "1"][..],
