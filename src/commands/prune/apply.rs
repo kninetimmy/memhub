@@ -238,9 +238,18 @@ fn require_project(conn: &Connection, paths: &ProjectPaths, binding: &Binding) -
 }
 
 pub fn scan_for_wrap_up(start: &Path) -> Result<WrapUpReport> {
+    scan_for_review(start, false)
+}
+
+pub fn scan_for_review(start: &Path, cache: bool) -> Result<WrapUpReport> {
     let paths = local_paths(start)?;
     let binding = Binding::read(&paths)?;
     let config = scan_config(&paths)?;
+    let mut scorer = if cache && config.retrieval.use_reranker {
+        similarity::Scorer::cached(&paths.memhub_dir)
+    } else {
+        similarity::Scorer::default()
+    };
     let mut conn = Connection::open_with_flags(
         &paths.db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -252,11 +261,14 @@ pub fn scan_for_wrap_up(start: &Path) -> Result<WrapUpReport> {
         &paths,
         &config,
         true,
-        true,
+        Some(&mut scorer),
         None,
         &binding.protected_files(&paths)?,
     )?;
     binding.require_connection(&tx, &paths)?;
+    drop(tx);
+    drop(conn);
+    scorer.finish();
     let items = report
         .items
         .into_iter()

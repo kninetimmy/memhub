@@ -11,7 +11,7 @@ repository = "https://github.com/kninetimmy/memhub"
 chrono = { version = "0.4", default-features = false }
 clap = { version = "4.5.38", features = ["derive"] }
 env_logger = "0.11.8"
-fastembed = { version = "5", default-features = false, features = ["ort-download-binaries-rustls-tls"] }
+fastembed = { version = "5.15", default-features = false, features = ["ort-download-binaries-rustls-tls"] }
 globset = "0.4"
 log = "0.4.28"
 # Tokio supplies stdin/stdout; rmcp's transport-io also enables Tokio networking.

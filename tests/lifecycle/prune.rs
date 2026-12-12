@@ -125,6 +125,8 @@ impl Fixture {
     }
 }
 
+#[path = "prune_cache.rs"]
+mod cache;
 #[path = "doc_relocation.rs"]
 mod doc_relocation;
 #[path = "prune_similarity.rs"]

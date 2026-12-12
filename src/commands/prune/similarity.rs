@@ -1,7 +1,9 @@
 //! Exhaustive, report-only overlap checks using the bundled compact reranker.
 
 mod dismissal;
+mod scorer;
 pub(super) use dismissal::{Pair, prepare as prepare_dismissal};
+pub(super) use scorer::Scorer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -14,9 +16,8 @@ use super::{
     SourceExcerpt, Subject, document_file, identifier,
 };
 use crate::Result;
-use crate::commands::review::ACCEPT_SIMILARITY_RERANK_THRESHOLD;
 use crate::retrieval::{
-    arch_section_embed_text, decision_embed_text, doc_chunk_embed_text, fact_embed_text, rerank,
+    arch_section_embed_text, decision_embed_text, doc_chunk_embed_text, fact_embed_text,
     task_embed_text,
 };
 
@@ -49,11 +50,18 @@ pub(super) fn visit(
     root: &Path,
     old: Option<(&str, i64)>,
     protected_files: &[FileIdentity],
+    scorer: &mut Scorer,
     visit: &mut impl FnMut(Item),
 ) -> Result<()> {
-    visit_matching(conn, root, old, None, protected_files, &mut |item, _, _| {
-        visit(item)
-    })
+    visit_matching(
+        conn,
+        root,
+        old,
+        None,
+        protected_files,
+        scorer,
+        &mut |item, _, _| visit(item),
+    )
 }
 
 fn visit_matching(
@@ -62,25 +70,32 @@ fn visit_matching(
     old: Option<(&str, i64)>,
     requested: Option<&str>,
     protected_files: &[FileIdentity],
+    scorer: &mut Scorer,
     visit: &mut impl FnMut(Item, &Row, &Row),
 ) -> Result<()> {
     let facts = facts(conn, None)?;
     let decisions = decisions(conn, None)?;
     if old.is_none() {
-        pairs(conn, &facts, Category::DuplicateFacts, requested, visit)?;
+        pairs(
+            conn,
+            &facts,
+            Category::DuplicateFacts,
+            requested,
+            scorer,
+            visit,
+        )?;
         pairs(
             conn,
             &decisions,
             Category::UnlinkedDecisions,
             requested,
+            scorer,
             visit,
         )?;
     }
     let mut targets: Vec<&Row> = facts.iter().filter(|row| row.active).collect();
     let other_targets = correction_targets(conn, root, None, protected_files)?;
     targets.extend(&other_targets);
-    // ponytail: exhaustive pair scoring; use a measured candidate index if
-    // corpus size makes this manual scan too slow, not a silent candidate cap.
     for source in facts.iter().chain(&decisions).filter(|row| !row.active) {
         if old.is_some_and(|old| old != (source.excerpt.source_type, source.excerpt.source_id)) {
             continue;
@@ -97,7 +112,7 @@ fn visit_matching(
                 candidates.push(target);
             }
         }
-        for target in matches(&source.match_text(), &candidates)? {
+        for target in scorer.matches(&source.match_text(), &candidates)? {
             let id = identifier(category, (&source.state, &target.state))?;
             visit(
                 Item {
@@ -144,26 +159,12 @@ fn selected(category: Category, a: &Row, b: &Row, requested: Option<&str>) -> Re
     }
 }
 
-fn matches<'a>(query: &str, candidates: &[&'a Row]) -> Result<Vec<&'a Row>> {
-    if candidates.is_empty() {
-        return Ok(candidates.to_vec());
-    }
-    let docs: Vec<_> = candidates.iter().map(|row| row.match_text()).collect();
-    let mut scored = rerank::rerank(query, &docs)?;
-    // Stable source order, independent of score ordering or result caps.
-    scored.sort_by_key(|&(index, _)| index);
-    Ok(scored
-        .into_iter()
-        .filter(|&(_, score)| score >= ACCEPT_SIMILARITY_RERANK_THRESHOLD)
-        .map(|(index, _)| candidates[index])
-        .collect())
-}
-
 fn pairs(
     conn: &Connection,
     rows: &[Row],
     category: Category,
     requested: Option<&str>,
+    scorer: &mut Scorer,
     visit: &mut impl FnMut(Item, &Row, &Row),
 ) -> Result<()> {
     let mut active = Vec::new();
@@ -190,7 +191,7 @@ fn pairs(
                 candidates.push(candidate);
             }
         }
-        for candidate in matches(&query.match_text(), &candidates)? {
+        for candidate in scorer.matches(&query.match_text(), &candidates)? {
             let id = identifier(category, (&candidate.state, &query.state))?;
             let (first, second) = if candidate.excerpt.source_id < query.excerpt.source_id {
                 (candidate, query)

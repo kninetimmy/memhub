@@ -230,10 +230,17 @@ mod tests {
             .unwrap();
         ctx.config.retrieval.use_reranker = true;
         let mut id = None;
-        similarity::visit(&ctx.conn, &ctx.paths.repo_root, None, &[], &mut |item| {
-            assert_eq!(item.category, Category::DuplicateFacts);
-            id = Some(item.id);
-        })
+        similarity::visit(
+            &ctx.conn,
+            &ctx.paths.repo_root,
+            None,
+            &[],
+            &mut similarity::Scorer::default(),
+            &mut |item| {
+                assert_eq!(item.category, Category::DuplicateFacts);
+                id = Some(item.id);
+            },
+        )
         .unwrap();
         let id = id.expect("similarity match");
         ctx.conn

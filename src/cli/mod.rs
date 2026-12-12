@@ -1602,11 +1602,12 @@ pub fn run(cli: Cli) -> Result<()> {
             PruneCommand::Scan {
                 json: as_json,
                 for_wrap_up,
+                cache,
             } => {
                 if for_wrap_up {
                     println!(
                         "{}",
-                        json!({ "prune_wrap_up": commands::prune::scan_for_wrap_up(&cwd)? })
+                        json!({ "prune_wrap_up": commands::prune::scan_for_review(&cwd, cache)? })
                     );
                 } else {
                     print_prune_report(&commands::prune::scan(&cwd)?, as_json, "prune_scan");

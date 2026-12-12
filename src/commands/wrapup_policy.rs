@@ -376,8 +376,10 @@ const PRUNE_REVIEW: &str = r#"## Optional prune review
 Run this phase only if the user explicitly asked for prune during this wrap-up
 (for example, `/wrap-up --prune`), even at minimal verbosity. Otherwise go straight
 to Render: no scan and no extra approval. Run it only after every approved
-ordinary write succeeds, from the intended repo root, using this read-only scan:
-`memhub prune scan --for-wrap-up --json`.
+ordinary write succeeds, from the intended repo root:
+`memhub prune scan --for-wrap-up --json --cache`. This reads project memory
+without changing it and can refresh a disposable local cache of pair scores.
+Omit `--cache` if the user asks for no cache.
 
 Read the version 1 `prune_wrap_up` report. If this binary does not support it,
 report that the requested review is unavailable, not that there are no candidates.

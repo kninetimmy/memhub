@@ -912,6 +912,9 @@ pub enum PruneCommand {
         /// Include guarded apply data for an opt-in wrap-up review.
         #[arg(long, requires = "json")]
         for_wrap_up: bool,
+        /// Reuse pair scores in a disposable local cache for interactive reviews.
+        #[arg(long, requires = "for_wrap_up")]
+        cache: bool,
     },
     /// Apply one reviewed wrap-up action from a local JSON request file.
     Apply {
