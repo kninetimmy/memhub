@@ -67,11 +67,12 @@
             " > Retrieval"
           ],
           "body_contains": [
-            "Low-confidence fallback (issue #225)"
+            "History of the empty and thin result",
+            "Decision 235 replaced"
           ]
         }
       ],
-      "notes": "answer: decision 186; also: decision 189, docs/reference/operations.md > Retrieval. category: seed, two-part"
+      "notes": "answer: decision 186; also: decision 189, docs/reference/operations.md > Retrieval (history of the empty and thin result). category: seed, two-part"
     },
     {
       "id": "seed-17",
@@ -348,18 +349,7 @@
         "Render conflict semantics:"
       ],
       "body_contains": [],
-      "also_accept": [
-        {
-          "source_type": "arch_section",
-          "title_contains": [
-            "Key Subsystems"
-          ],
-          "body_contains": [
-            "DB-wins-with-backup"
-          ]
-        }
-      ],
-      "notes": "answer: decision 8; also: arch_section 6. category: paraphrase"
+      "notes": "answer: decision 8. category: paraphrase"
     },
     {
       "id": "semantic-index-source-files-only",
@@ -452,11 +442,14 @@
       "body_contains": [],
       "also_accept": [
         {
-          "source_type": "decision",
+          "source_type": "doc_chunk",
           "title_contains": [
-            "Recall returns top-3"
+            " > Retrieval"
           ],
-          "body_contains": []
+          "body_contains": [
+            "the response is empty",
+            "rerank_cutoff_dropped_all"
+          ]
         },
         {
           "source_type": "doc_chunk",
@@ -466,18 +459,9 @@
           "body_contains": [
             "Partial-token FTS (issue #225)"
           ]
-        },
-        {
-          "source_type": "doc_chunk",
-          "title_contains": [
-            " > Retrieval"
-          ],
-          "body_contains": [
-            "Low-confidence fallback (issue #225)"
-          ]
         }
       ],
-      "notes": "answer: decision 188; also: decision 186, docs/reference/operations.md > Retrieval (\"Partial-token FTS (issue #225)\"), docs/reference/operations.md > Retrieval (\"Low-confidence fallback (issue #225)\"). category: two-part"
+      "notes": "answer: decision 188; also: docs/reference/operations.md > Retrieval (cutoff warning), docs/reference/operations.md > Retrieval (partial-token FTS). category: two-part"
     },
     {
       "id": "two-hero-generator",
@@ -693,18 +677,21 @@
         " > Retrieval"
       ],
       "body_contains": [
-        "\"low_confidence\": true"
+        "History of the empty and thin result",
+        "Decision 235 replaced"
       ],
       "also_accept": [
         {
           "source_type": "decision",
           "title_contains": [
-            "Recall returns top-3"
+            "Recall returns compact hits"
           ],
-          "body_contains": []
+          "body_contains": [
+            "one nonsense cutoff"
+          ]
         }
       ],
-      "notes": "answer: docs/reference/operations.md > Retrieval; also: decision 186. category: doc chunk"
+      "notes": "answer: docs/reference/operations.md > Retrieval (history of the empty and thin result); also: decision 235 (the flag was removed). category: doc chunk"
     },
     {
       "id": "doc-prd-m9-promotable",
@@ -750,10 +737,10 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Document Ingestion"
+        "Documents and machine-global memory"
       ],
       "body_contains": [
-        "Writer owns chunk cleanup"
+        "explicitly remove old chunks before re-ingest"
       ],
       "also_accept": [
         {
@@ -764,7 +751,7 @@
           "body_contains": []
         }
       ],
-      "notes": "answer: arch_section 9; also: fact 57. category: architecture section"
+      "notes": "answer: arch_section Documents and machine-global memory; also: fact 57. category: architecture section"
     },
     {
       "id": "arch-publication-atomic",
@@ -776,10 +763,11 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Security Invariants"
+        "Transfer, archival and verification"
       ],
       "body_contains": [
-        "manifest rename as the single publication point"
+        "Publication is",
+        "atomic at the manifest"
       ],
       "also_accept": [
         {
@@ -792,7 +780,7 @@
           ]
         }
       ],
-      "notes": "answer: arch_section 7; also: docs/reference/operations.md > Cross-machine Drive sync. category: architecture section"
+      "notes": "answer: arch_section Transfer, archival and verification; also: docs/reference/operations.md > Cross-machine Drive sync. category: architecture section"
     },
     {
       "id": "near-kubernetes-helm",
@@ -879,12 +867,12 @@
         {
           "source_type": "fact",
           "title_contains": [
-            "clippy.local-version-drift"
+            "clippy.local-clean"
           ],
           "body_contains": []
         }
       ],
-      "notes": "answer: fact 31; also: decision 165, fact 33. category: seed, keyword"
+      "notes": "answer: fact 31; also: decision 165, fact 60. category: seed, keyword"
     },
     {
       "id": "seed-47",
@@ -903,13 +891,6 @@
         {
           "source_type": "fact",
           "title_contains": [
-            "clippy.local-version-drift"
-          ],
-          "body_contains": []
-        },
-        {
-          "source_type": "fact",
-          "title_contains": [
             "clippy.local-clean"
           ],
           "body_contains": []
@@ -922,7 +903,7 @@
           "body_contains": []
         }
       ],
-      "notes": "answer: task 125; also: fact 33, fact 60, fact 31. category: seed, keyword"
+      "notes": "answer: task 125; also: fact 60, fact 31. category: seed, keyword"
     },
     {
       "id": "seed-53",
@@ -934,10 +915,11 @@
       "kind": "match",
       "source_type": "arch_section",
       "title_contains": [
-        "Key Subsystems"
+        "Project-memory retrieval"
       ],
       "body_contains": [
-        "rerank_candidate_pool"
+        "configurable candidate pool",
+        "nonsense cutoff"
       ],
       "also_accept": [
         {
@@ -950,7 +932,7 @@
           ]
         }
       ],
-      "notes": "answer: arch_section 6 (Key Subsystems); also: docs/reference/operations.md > Retrieval (\"Hybrid recall (the default)\"). category: seed"
+      "notes": "answer: arch_section Project-memory retrieval; also: docs/reference/operations.md > Retrieval (Hybrid recall). category: seed"
     }
   ]
 }

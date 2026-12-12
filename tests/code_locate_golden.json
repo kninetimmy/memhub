@@ -6,25 +6,25 @@
       "id": "cosine-similarity",
       "query": "compute the cosine similarity between two embedding vectors",
       "kind": "match",
-      "path_contains": ["src/code_index/locate.rs"],
-      "symbol_contains": "cosine",
-      "notes": "cosine_similarity helper in the locate fusion path."
+      "path_contains": ["src/retrieval/util.rs"],
+      "symbol_contains": "cosine_similarity",
+      "notes": "Shared cosine_similarity helper used by locate."
     },
     {
       "id": "build-fts-match",
       "query": "turn a free text query into a quoted FTS5 AND expression",
       "kind": "match",
-      "path_contains": ["src/code_index/locate.rs"],
-      "symbol_contains": "fts_match",
-      "notes": "build_fts_match tokenizer."
+      "path_contains": ["src/retrieval/util.rs"],
+      "symbol_contains": "build_fts_match",
+      "notes": "Shared build_fts_match helper for the all-token query."
     },
     {
       "id": "clip-snippet",
-      "query": "read a short clipped excerpt of a chunk body from disk",
+      "query": "return a short clipped excerpt of an indexed chunk body",
       "kind": "match",
       "path_contains": ["src/code_index/locate.rs"],
-      "symbol_contains": "snippet",
-      "notes": "read_snippet breadcrumb clipper."
+      "symbol_contains": "clip_snippet",
+      "notes": "clip_snippet limits the indexed text shown in each breadcrumb."
     },
     {
       "id": "drive-divergence-verdict",
