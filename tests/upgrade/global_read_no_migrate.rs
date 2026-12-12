@@ -354,7 +354,9 @@ fn make_ledger_older(f: &Fixture, head: &str) -> String {
 }
 
 fn remove_last_migration(conn: &Connection, head: &str) -> String {
-    if head == "0028_document_former_root" {
+    if head == "0029_global_accept_identity" {
+        crate::support::legacy_accept_markers(conn);
+    } else if head == "0028_document_former_root" {
         conn.execute("ALTER TABLE projects DROP COLUMN former_document_root", [])
             .expect("undo former document root column");
     } else if head == "0027_prune_dismissals" {

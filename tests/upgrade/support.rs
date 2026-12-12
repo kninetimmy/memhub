@@ -90,6 +90,17 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+/// Recreate the pre-0029 receipt table on an empty test store before
+/// rolling back its ledger. The new primary key can't be dropped in place.
+pub fn legacy_accept_markers(conn: &rusqlite::Connection) {
+    conn.execute("DROP TABLE global_accept_markers", [])
+        .unwrap();
+    conn.execute_batch(include_str!(
+        "../../migrations/0016_global_accept_markers.sql"
+    ))
+    .unwrap();
+}
+
 /// Dry runs validate the package name but never build or install.
 pub fn upgrade_source() -> tempfile::TempDir {
     let source = tempfile::tempdir().expect("upgrade source");

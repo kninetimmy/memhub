@@ -113,7 +113,7 @@ pre-0026 repo DB (for example, 0025) to 0026 before reporting, taking the
 usual pre-migration copy for an initialized DB. Now both scan entry points
 refuse pre-0026 schemas and point to `memhub upgrade`; neither migrates
 nor creates or replaces that copy. Before the former-root column, schemas
-0026 and 0027 could be scanned as is; both still can, and so can 0028.
+0026 and 0027 could be scanned as is; both still can, as can 0028 and 0029.
 Before, `review stale` seeded a missing `config.toml` during its maintained
 open. Both scan entry points now use `config.example.toml` in place when
 the live config is absent, or the built-in defaults when both are absent.
@@ -1948,6 +1948,24 @@ no `global` on MCP `doc_add`) · `/global` (skill). Global memory is
 **not** exported by `memhub export` (per-machine; re-add on another
 machine).
 
+**Retrying global approvals (schema 0029).** A crash can leave a proposal
+pending after its global write has committed. The global store records a
+receipt in the same transaction as the write. Before 0029, the checkout
+path and pending ID alone could match an unrelated proposal after import.
+Receipts now also carry a SHA-256 fingerprint of the original proposal
+(kind, payload, rationale, actor identities, provenance and creation time).
+At the same checkout, restoring the same pending proposal reuses its
+receipt; a different fingerprint gets its own write and receipt.
+
+Older receipts are preserved without a fingerprint. If one matches the
+checkout and pending ID, even `review accept --force` leaves the proposal
+pending. Compare `memhub review show <pending-id>` with the global row
+named in the error (`memhub get-row fact|decision <row-id> --scope global`).
+Reject a redundant proposal, or have the agent re-stage a needed change
+under a new ID for review. Receipts stay machine-local. The shared schema
+advances to 0029 for both stores; upgrade older clients before opening a
+migrated store or adopting a 0029 snapshot.
+
 Onboarding exposes two explicit toggles — `[retrieval] mode` (fts vs
 hybrid) and the machine-global store — plus two auto-followers with a
 manual override: `[retrieval] use_reranker` (auto-on with hybrid) and
@@ -2775,7 +2793,7 @@ the new repair finding. Ordinarily missing document, stale-fact and
 idle-task IDs are unchanged from PR #455.
 Returning to exactly the dismissed state matches the same ID again.
 The scan does not prune or otherwise edit old dismissal records. It
-reads schema 0026, 0027 or 0028 without applying migrations. `dismiss` skips
+reads schemas 0026 through 0029 without applying migrations. `dismiss` skips
 open maintenance, including proposal expiry. On schema 0026 only, a
 valid dismissal adds dismissal storage using the standard migration backup.
 `status` retains the ordinary maintained open. Dismissal audit entries

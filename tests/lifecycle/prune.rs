@@ -84,6 +84,21 @@ impl Fixture {
         Connection::open(self.repo.join(".memhub/project.sqlite")).unwrap()
     }
 
+    fn before_0029(&self) -> Connection {
+        let db = self.db();
+        db.execute("DROP TABLE global_accept_markers", []).unwrap();
+        db.execute_batch(include_str!(
+            "../../migrations/0016_global_accept_markers.sql"
+        ))
+        .unwrap();
+        db.execute(
+            "DELETE FROM schema_migrations WHERE version = '0029_global_accept_identity'",
+            [],
+        )
+        .unwrap();
+        db
+    }
+
     fn document(&self, name: &str, new_bytes: Option<&[u8]>, archived: bool) {
         let path = self.temp.path().join(name); // Deliberately external to the repo.
         fs::write(&path, "# Original").unwrap();
@@ -392,7 +407,7 @@ fn dismiss_is_logged_once_and_source_changes_bring_candidates_back_before_cap() 
 #[test]
 fn scan_reads_0026_without_migrating_and_dismiss_uses_the_standard_migration_backup() {
     let f = Fixture::new();
-    f.db()
+    f.before_0029()
         .execute_batch(
             "DROP TABLE prune_dismissals;
          ALTER TABLE projects DROP COLUMN former_document_root;
@@ -445,7 +460,7 @@ fn scan_reads_0026_without_migrating_and_dismiss_uses_the_standard_migration_bac
 #[test]
 fn scan_and_review_stale_refuse_a_pre_0026_ledger_without_migrating() {
     let f = Fixture::new();
-    f.db()
+    f.before_0029()
         .execute_batch(
             "DROP TABLE prune_dismissals;
              ALTER TABLE projects DROP COLUMN former_document_root;
