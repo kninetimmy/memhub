@@ -62,6 +62,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: ubuntu-latest
+            features: ""
           - os: windows-latest
             features: ""
           - os: macos-latest
