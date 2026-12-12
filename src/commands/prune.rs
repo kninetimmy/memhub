@@ -3,11 +3,13 @@
 mod apply;
 mod backups;
 mod dismissal;
+mod policy;
 mod similarity;
 pub(super) use apply::binding::Binding as LocalDatabaseBinding;
-pub use apply::{Host as ApplyHost, apply, scan_for_wrap_up};
+pub use apply::{Host as ApplyHost, apply, apply_standalone, scan_for_review, scan_for_wrap_up};
 pub(super) use backups::RETAIN as BACKUPS_RETENTION_COUNT;
 pub use dismissal::dismiss;
+pub(crate) use policy::review_policy;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -264,7 +266,15 @@ fn scan_readonly_paths(paths: &ProjectPaths, old: Option<(&str, i64)>) -> Result
             )));
         }
     };
-    scan_in(&tx, paths, &config, has_dismissals, true, old, &[])
+    scan_in(
+        &tx,
+        paths,
+        &config,
+        has_dismissals,
+        Some(&mut similarity::Scorer::default()),
+        old,
+        &[],
+    )
 }
 
 fn scan_config(paths: &ProjectPaths) -> Result<ProjectConfig> {
@@ -289,7 +299,7 @@ fn scan_config(paths: &ProjectPaths) -> Result<ProjectConfig> {
 /// Status already has a maintained open; reuse it without another open.
 pub(super) fn scan_project(ctx: &db::ProjectContext) -> Result<Report> {
     let tx = ctx.conn.unchecked_transaction()?;
-    scan_in(&tx, &ctx.paths, &ctx.config, true, false, None, &[])
+    scan_in(&tx, &ctx.paths, &ctx.config, true, None, None, &[])
 }
 
 fn scan_in(
@@ -297,10 +307,11 @@ fn scan_in(
     paths: &ProjectPaths,
     config: &ProjectConfig,
     has_dismissals: bool,
-    include_similarity: bool,
+    scorer: Option<&mut similarity::Scorer>,
     old: Option<(&str, i64)>,
     protected_files: &[FileIdentity],
 ) -> Result<Report> {
+    let include_similarity = scorer.is_some();
     let dismissed = if has_dismissals {
         conn.prepare("SELECT identifier FROM prune_dismissals WHERE project_id = 1")?
             .query_map([], |r| r.get::<_, String>(0))?
@@ -343,8 +354,15 @@ fn scan_in(
     } else {
         None
     };
-    if include_similarity && config.retrieval.use_reranker {
-        similarity::visit(conn, &paths.repo_root, old, protected_files, &mut visit)?;
+    if let Some(scorer) = scorer.filter(|_| config.retrieval.use_reranker) {
+        similarity::visit(
+            conn,
+            &paths.repo_root,
+            old,
+            protected_files,
+            scorer,
+            &mut visit,
+        )?;
     }
     report.backup_warning = backup_warning;
     if include_similarity && !config.retrieval.use_reranker {

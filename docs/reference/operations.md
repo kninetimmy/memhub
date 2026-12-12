@@ -2609,6 +2609,22 @@ window, and `task show` still supplies full notes on demand.
 
 ## Prune review
 
+### Standalone guided review
+
+Use `/prune` on Claude Code, OpenCode or Antigravity, or `$prune` on
+Codex, to review cleanup without ending a session. This is a separate
+invocation of the same review used by `/wrap-up --prune`. A status count
+or upgrade report is informational and never starts a review.
+
+Each wrapper reads `memhub prune policy --host <host>` from the installed
+binary. The standalone scan uses `--for-review`, an alias of `--for-wrap-up`
+with the same version 1 `prune_wrap_up` JSON report. Both reviews use the
+local score cache unless you ask to omit it. The approval and recovery rules
+below apply to both. Standalone apply adds `--standalone` for `<host>:prune`
+attribution. After the approved actions succeed, the agent renders once.
+With no approved actions it stops without rendering. It never runs ordinary
+wrap-up writes, archives a transcript or pushes a sync snapshot.
+
 ### During wrap-up (opt-in)
 
 Before, wrap-up went straight from successful ordinary writes to render, then
@@ -2838,11 +2854,25 @@ These categories share the 25-item per-category cap, overflow counts and
 source-state dismissal identifiers. Both rows' stored state participates
 in each pair's identifier, including document-parent or architecture-source
 state where relevant. Document path/content state also participates, so a
-changed or redirected source invalidates its prior dismissal. All eligible
-pairs are scored during scans; the cap limits the display, not the search.
-This exhaustive manual review can take longer on
-large corpora, but loads no embedding model and writes no memory, index,
-query log or file. The four original categories retain their IDs.
+changed or redirected source invalidates its prior dismissal. Every eligible
+pair is checked; the cap limits the display, not the search. Previously each
+scan scored every pair from scratch. Plain `memhub prune scan` still does,
+without changing project memory, writing a cache or logging queries. Large
+scans on machines with at least eight logical CPUs split comparisons across
+two model sessions. Each pair is still scored alone to keep results
+independent of the other pairs. The four original categories retain their IDs.
+
+Interactive review uses `memhub prune scan --for-wrap-up --json --cache`.
+The first scan can take minutes. Later scans reuse scores for identical
+ordered model inputs, including non-matches, while rebuilding the findings
+from current rows, files and dismissals. The optional `.memhub/prune-scores.cache`
+contains hashes and scores, not source text or approval records. It keeps up
+to 100,000 pairs locally; the rest are still scored. Changed inputs or model
+assets cause recomputation. An unusable cache falls back to scoring. It can
+be removed at any time and is outside memory export and Drive sync.
+Omit `--cache` for a fresh review without cache reads or writes. Neither
+apply nor dismissal trusts cached scores.
+
 `memhub status` counts only those four categories, not similarity matches.
 Dismissal resolves model-free matches first, in a read snapshot. Only
 if none matches does it look for and score the requested similarity pair.

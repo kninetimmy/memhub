@@ -44,10 +44,28 @@ const TOKENIZER_CONFIG_JSON: &[u8] = include_bytes!(concat!(
 
 static MODEL: OnceLock<Mutex<TextRerank>> = OnceLock::new();
 
+/// Invalidate local scan results when any bundled model input changes.
+pub(crate) fn model_digest() -> String {
+    use super::util::sha256_hex;
+    let assets = [
+        MODEL_ONNX,
+        TOKENIZER_JSON,
+        CONFIG_JSON,
+        SPECIAL_TOKENS_JSON,
+        TOKENIZER_CONFIG_JSON,
+    ];
+    sha256_hex(assets.map(sha256_hex).concat().as_bytes())
+}
+
 fn shared() -> Result<&'static Mutex<TextRerank>> {
     if let Some(m) = MODEL.get() {
         return Ok(m);
     }
+    let model = load(RerankInitOptionsUserDefined::default())?;
+    Ok(MODEL.get_or_init(|| Mutex::new(model)))
+}
+
+fn load(options: RerankInitOptionsUserDefined) -> Result<TextRerank> {
     let tokenizer_files = TokenizerFiles {
         tokenizer_file: TOKENIZER_JSON.to_vec(),
         config_file: CONFIG_JSON.to_vec(),
@@ -56,12 +74,8 @@ fn shared() -> Result<&'static Mutex<TextRerank>> {
     };
     let user_model =
         UserDefinedRerankingModel::new(OnnxSource::Memory(MODEL_ONNX.to_vec()), tokenizer_files);
-    let model =
-        TextRerank::try_new_from_user_defined(user_model, RerankInitOptionsUserDefined::default())
-            .map_err(|e| {
-                MemhubError::Rerank(format!("failed to load {RERANKER_MODEL_NAME}: {e}"))
-            })?;
-    Ok(MODEL.get_or_init(|| Mutex::new(model)))
+    TextRerank::try_new_from_user_defined(user_model, options)
+        .map_err(|e| MemhubError::Rerank(format!("failed to load {RERANKER_MODEL_NAME}: {e}")))
 }
 
 /// Score (query, doc) pairs with the bundled cross-encoder and return
@@ -81,6 +95,10 @@ pub fn rerank(query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
     let mut model = cell
         .lock()
         .map_err(|e| MemhubError::Rerank(format!("rerank mutex poisoned: {e}")))?;
+    score(&mut model, query, docs)
+}
+
+fn score(model: &mut TextRerank, query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
     let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
     // Batch size 1 scores each passage on its own. The bundled model is int8
     // dynamic-quantized, so a row's score shifts with the passages sharing its
@@ -92,9 +110,74 @@ pub fn rerank(query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
     Ok(results.into_iter().map(|r| (r.index, r.score)).collect())
 }
 
+/// Exhaustive scans have many independent pairs. Split the CPU budget across
+/// two sessions, never a shared quantization batch. Drop both after the scan.
+#[derive(Default)]
+pub(crate) struct ScanReranker {
+    workers: Option<(TextRerank, TextRerank)>,
+}
+
+impl ScanReranker {
+    /// Unlike recall, the scanner only needs the original index and logit.
+    pub(crate) fn scores(&mut self, query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
+        if docs.len() < 16 {
+            return rerank(query, docs);
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        if cpus < 8 {
+            return rerank(query, docs);
+        }
+        self.split_scores(query, docs, cpus / 2)
+    }
+
+    fn split_scores(
+        &mut self,
+        query: &str,
+        docs: &[String],
+        threads: usize,
+    ) -> Result<Vec<(usize, f32)>> {
+        if self.workers.is_none() {
+            let options = RerankInitOptionsUserDefined::default().with_intra_threads(threads);
+            self.workers = Some((load(options.clone())?, load(options)?));
+        }
+        let (left, right) = self.workers.as_mut().unwrap();
+        let (a, b) = docs.split_at(docs.len() / 2);
+        std::thread::scope(|scope| {
+            let worker =
+                std::thread::Builder::new().spawn_scoped(scope, || score(left, query, a))?;
+            let second = score(right, query, b);
+            let mut first = worker
+                .join()
+                .map_err(|_| MemhubError::Rerank("prune scoring worker panicked".into()))??;
+            first.extend(second?.into_iter().map(|(i, s)| (i + a.len(), s)));
+            Ok(first)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_preserves_individual_scores_and_indices_across_uneven_halves() {
+        let docs: Vec<_> = (0..19)
+            .map(|i| format!("{} {i}", "Memory safety in Rust. ".repeat(1 + i * 3)))
+            .collect();
+        let mut scan = ScanReranker::default();
+        for query in ["ownership", "borrowing a value"] {
+            let mut expected = rerank(query, &docs).unwrap();
+            // Exercise both halves even on two-core CI runners.
+            let mut actual = scan.split_scores(query, &docs, 1).unwrap();
+            expected.sort_by_key(|s| s.0);
+            actual.sort_by_key(|s| s.0);
+            assert_eq!(actual.len(), docs.len());
+            for ((i, score), (j, original)) in actual.into_iter().zip(expected) {
+                assert_eq!(i, j);
+                assert!((score - original).abs() < 1e-4, "score for {i}");
+            }
+        }
+    }
 
     #[test]
     fn rerank_empty_input_returns_empty_without_loading_model() {

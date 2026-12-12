@@ -96,7 +96,7 @@ pub(super) fn propose_prune_fact_in_tx(
     actor: &str,
     candidate: &str,
 ) -> Result<i64> {
-    let rationale = format!("wrap-up prune replacement for candidate {candidate}");
+    let rationale = format!("prune replacement for candidate {candidate}");
     let payload = fact_payload(key, value, &rationale, kind, false)?;
     insert_pending_write_in_tx(
         tx,
@@ -105,7 +105,7 @@ pub(super) fn propose_prune_fact_in_tx(
         &rationale,
         host,
         actor,
-        (actor, "wrap-up prune propose fact"),
+        (actor, "prune propose fact"),
         "{}",
     )
 }

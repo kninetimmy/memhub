@@ -1,4 +1,4 @@
-//! Single-item apply for wrap-up. Requests carry data, never commands or paths.
+//! Single-item apply for both prune workflows. Requests carry data, never commands or paths.
 
 use std::io::Read;
 
@@ -22,12 +22,12 @@ pub enum Host {
 }
 
 impl Host {
-    fn attribution(self) -> (&'static str, &'static str) {
+    pub(super) fn name(self) -> &'static str {
         match self {
-            Self::Claude => ("claude-code", "claude:wrap-up"),
-            Self::Codex => ("codex", "codex:wrap-up"),
-            Self::Opencode => ("opencode", "opencode:wrap-up"),
-            Self::Antigravity => ("antigravity", "antigravity:wrap-up"),
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Opencode => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -222,7 +222,7 @@ fn require_project(conn: &Connection, paths: &ProjectPaths, binding: &Binding) -
     binding.require_connection(conn, paths)?;
     if db::ledger_schema(conn)?.as_deref() != Some(db::latest_schema_version()) {
         return Err(invalid(
-            "wrap-up prune needs a current local database schema",
+            "prune review needs a current local database schema",
         ));
     }
     let root: Option<String> =
@@ -231,16 +231,25 @@ fn require_project(conn: &Connection, paths: &ProjectPaths, binding: &Binding) -
         })?;
     if root.and_then(|root| fs::canonicalize(root).ok()).as_ref() != Some(&paths.repo_root) {
         return Err(invalid(
-            "wrap-up prune database does not belong to this project root",
+            "prune review database does not belong to this project root",
         ));
     }
     Ok(())
 }
 
 pub fn scan_for_wrap_up(start: &Path) -> Result<WrapUpReport> {
+    scan_for_review(start, false)
+}
+
+pub fn scan_for_review(start: &Path, cache: bool) -> Result<WrapUpReport> {
     let paths = local_paths(start)?;
     let binding = Binding::read(&paths)?;
     let config = scan_config(&paths)?;
+    let mut scorer = if cache && config.retrieval.use_reranker {
+        similarity::Scorer::cached(&paths.memhub_dir)
+    } else {
+        similarity::Scorer::default()
+    };
     let mut conn = Connection::open_with_flags(
         &paths.db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -252,11 +261,14 @@ pub fn scan_for_wrap_up(start: &Path) -> Result<WrapUpReport> {
         &paths,
         &config,
         true,
-        true,
+        Some(&mut scorer),
         None,
         &binding.protected_files(&paths)?,
     )?;
     binding.require_connection(&tx, &paths)?;
+    drop(tx);
+    drop(conn);
+    scorer.finish();
     let items = report
         .items
         .into_iter()
@@ -324,6 +336,14 @@ fn matches_offer(request: &Request, item: &Item) -> bool {
 }
 
 pub fn apply(start: &Path, name: &str, host: Host) -> Result<Outcome> {
+    apply_as(start, name, host, "wrap-up")
+}
+
+pub fn apply_standalone(start: &Path, name: &str, host: Host) -> Result<Outcome> {
+    apply_as(start, name, host, "prune")
+}
+
+fn apply_as(start: &Path, name: &str, host: Host, skill: &str) -> Result<Outcome> {
     let paths = local_paths(start)?;
     let binding = Binding::read(&paths)?;
     let request = read_request(&paths, name)?;
@@ -332,7 +352,11 @@ pub fn apply(start: &Path, name: &str, host: Host) -> Result<Outcome> {
             "prune request does not match this local project/database",
         ));
     }
-    let (proposal_actor, actor) = host.attribution();
+    let proposal_actor = match host {
+        Host::Claude => "claude-code",
+        _ => host.name(),
+    };
+    let actor = &format!("{}:{skill}", host.name());
     let id = request.candidate.as_str();
     let stale = || {
         invalid(format!(

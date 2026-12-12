@@ -81,7 +81,7 @@ Please install memhub for me, then turn on hybrid recall.
    make it available across your sessions).
 5. Copy the user-level skills so /wrap-up, /catch-up, /check-init,
    /init-project, /recall, /locate, /reindex, /eval-recall, /doc,
-   /global, /audit-md, and /upgrade all work as slash commands:
+   /global, /audit-md, /prune, and /upgrade all work as slash commands:
 
        POSIX shell (bash/zsh):
        mkdir -p ~/.claude/commands
@@ -184,7 +184,7 @@ Please install memhub for me, then turn on hybrid recall.
 
 5. Copy the user-level skills so /wrap-up, /catch-up, /check-init,
    /init-project, /recall, /locate, /reindex, /eval-recall, /doc,
-   /global, /audit-md, and /upgrade all work:
+   /global, /audit-md, /prune, and /upgrade all work:
 
        POSIX shell (bash/zsh):
        mkdir -p ~/.codex/skills
@@ -295,7 +295,7 @@ Please install memhub for me, then turn on hybrid recall.
    If that file already exists, merge only the `mcp.servers.memhub` block.
 5. Copy the user-level skills so /wrap-up, /catch-up, /check-init,
    /init-project, /recall, /locate, /reindex, /eval-recall, /doc,
-   /global, /audit-md, and /upgrade all work:
+   /global, /audit-md, /prune, and /upgrade all work:
 
        POSIX shell (bash/zsh):
        mkdir -p ~/.config/opencode/skills ~/.config/opencode/commands
@@ -388,7 +388,7 @@ Please install memhub for me.
 3. Register the MCP server with agy mcp add memhub memhub serve.
 4. Copy the user-level skills so /wrap-up, /catch-up, /check-init,
    /init-project, /recall, /locate, /reindex, /eval-recall, /doc,
-   /global, /audit-md, and /upgrade all work as slash commands:
+   /global, /audit-md, /prune, and /upgrade all work as slash commands:
 
        POSIX shell (bash/zsh):
        mkdir -p ~/.gemini/config/skills
@@ -572,14 +572,18 @@ You: "/wrap-up"
 
 The `/wrap-up` gate is the whole point: the agent is good at surfacing knowledge, and you decide what's true.
 
-Ordinary wrap-up still goes from approved writes to render and, if enabled, sync.
-On `main` after v0.4.0, add `--prune` to the wrap-up invocation on Claude
-Code, Codex, OpenCode, or Antigravity (or explicitly ask to include a prune
-review) to review repo-local cleanup between writes and render. The agent shows
-the evidence and one action per candidate. Prune requires its own approval,
-and a fact replacement is only staged for separate acceptance. The full scan
-can be slow; you can skip it without repeating ordinary writes. If an apply
-fails, the agent stops and shows what landed and what remains. See
+To clean up project memory without ending your session, use `/prune` on
+Claude Code, OpenCode or Antigravity, or `$prune` on Codex. To include the
+same review between ordinary writes and render, use `/wrap-up --prune`.
+Plain `/wrap-up` skips cleanup.
+
+The agent shows evidence and one proposed action per finding. Choose the
+items to approve. Fact replacements need separate acceptance, and backup
+deletions require approval of the exact files. If an action fails, the agent
+stops and reports what landed and what remains. Interactive reviews reuse
+unchanged comparisons in a local cache; the first scan can take minutes.
+For a read-only report, run `memhub prune scan`. The `memhub upgrade`
+summary reports counts without applying prune actions. See
 [prune review](docs/reference/operations.md#prune-review)
 for the action, storage, and recovery limits.
 
@@ -873,6 +877,7 @@ Sync state (the `[sync]` config and the per-machine baseline marker) is wiring, 
 | `memhub code index/status/rm` | Build / inspect / drop the local code index (`.memhub/code_index.sqlite`) |
 | `memhub global enable/disable/status` | Opt this repo into optional machine-global memory (`~/.memhub/global.sqlite`) |
 | `memhub review list/accept/reject` | Triage agent-proposed writes |
+| `memhub prune scan [--json]` | List cleanup candidates without applying changes |
 | `memhub render` | Emit local `PROJECT.md` (state, architecture section index, session note stubs; the index and stubs may be dropped to keep it within its size budget) and `PROJECT_LEDGER.md` from the DB |
 | `memhub index status/rebuild` | Embedding coverage; backfill for `fts → hybrid` migrations |
 | `memhub eval retrieval` | Run the Recall@K harness against `tests/retrieval_golden.json` |
@@ -897,7 +902,7 @@ memhub has two retrieval modes, and the install prompt asks you to pick one. Set
 
 - Reads `CLAUDE.md` at session start.
 - MCP server registered repo-scoped via the committed [`.mcp.json`](.mcp.json), so there is nothing to set up per machine in this repo.
-- User-level skills at `~/.claude/commands/`: `/wrap-up`, `/catch-up`, `/check-init`, `/init-project`, `/recall`, `/locate`, `/reindex`, `/eval-recall`, `/doc`, `/global`, `/audit-md`, `/upgrade`. The hibernated `/metrics` template is retained for feature builds but not installed by default.
+- User-level skills at `~/.claude/commands/`: `/wrap-up`, `/catch-up`, `/check-init`, `/init-project`, `/recall`, `/locate`, `/reindex`, `/eval-recall`, `/doc`, `/global`, `/audit-md`, `/prune`, `/upgrade`. The hibernated `/metrics` template is retained for feature builds but not installed by default.
 
 **Codex CLI**
 

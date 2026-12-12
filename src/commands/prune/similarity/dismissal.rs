@@ -15,13 +15,21 @@ pub(in crate::commands::prune) fn prepare(
     id: &str,
 ) -> Result<Option<Pair>> {
     let mut pair = None;
-    visit_matching(conn, root, None, Some(id), &[], &mut |item, a, b| {
-        pair = Some(Pair {
-            category: item.category,
-            a: (a.excerpt.source_type, a.excerpt.source_id),
-            b: (b.excerpt.source_type, b.excerpt.source_id),
-        });
-    })?;
+    visit_matching(
+        conn,
+        root,
+        None,
+        Some(id),
+        &[],
+        &mut Scorer::default(),
+        &mut |item, a, b| {
+            pair = Some(Pair {
+                category: item.category,
+                a: (a.excerpt.source_type, a.excerpt.source_id),
+                b: (b.excerpt.source_type, b.excerpt.source_id),
+            });
+        },
+    )?;
     Ok(pair)
 }
 
@@ -63,18 +71,27 @@ impl Pair {
         };
         if category == Category::CorrectionSweep {
             if pair.is_current_rows(conn, id, &a, &b)?
-                && !matches(&a.match_text(), &[&b])?.is_empty()
+                && !Scorer::default()
+                    .matches(&a.match_text(), &[&b])?
+                    .is_empty()
             {
                 found = Some(pair);
             }
         } else {
-            pairs(conn, &[a, b], category, Some(id), &mut |_, a, b| {
-                found = Some(Self {
-                    category,
-                    a: (a.excerpt.source_type, a.excerpt.source_id),
-                    b: (b.excerpt.source_type, b.excerpt.source_id),
-                });
-            })?;
+            pairs(
+                conn,
+                &[a, b],
+                category,
+                Some(id),
+                &mut Scorer::default(),
+                &mut |_, a, b| {
+                    found = Some(Self {
+                        category,
+                        a: (a.excerpt.source_type, a.excerpt.source_id),
+                        b: (b.excerpt.source_type, b.excerpt.source_id),
+                    });
+                },
+            )?;
         }
         Ok(found)
     }

@@ -905,21 +905,32 @@ pub enum ReviewCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum PruneCommand {
+    /// Print the standalone review workflow for an agent host.
+    Policy {
+        #[arg(long, value_enum)]
+        host: crate::commands::prune::ApplyHost,
+    },
     /// List cleanup candidates without acting on them.
     Scan {
         #[arg(long)]
         json: bool,
-        /// Include guarded apply data for an opt-in wrap-up review.
-        #[arg(long, requires = "json")]
+        /// Include guarded apply data for an interactive prune review.
+        #[arg(long, visible_alias = "for-review", requires = "json")]
         for_wrap_up: bool,
+        /// Reuse pair scores in a disposable local cache for interactive reviews.
+        #[arg(long, requires = "for_wrap_up")]
+        cache: bool,
     },
-    /// Apply one reviewed wrap-up action from a local JSON request file.
+    /// Apply one reviewed action from a local JSON request file.
     Apply {
         /// 32 lowercase hex digits in .memhub/prune-apply-<request>.json.
         #[arg(long)]
         request: String,
         #[arg(long, value_enum)]
         host: crate::commands::prune::ApplyHost,
+        /// Attribute this action to standalone /prune instead of /wrap-up.
+        #[arg(long)]
+        standalone: bool,
     },
     /// Hide this candidate until its source state changes.
     Dismiss {
