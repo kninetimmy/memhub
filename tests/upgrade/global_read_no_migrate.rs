@@ -409,10 +409,9 @@ fn write_golden(f: &Fixture) -> String {
 fn finish_global_row(f: &Fixture) -> Value {
     let work = tempdir().expect("work dir");
     let args = ["upgrade", "--finish", "--json", "--no-gc", "--no-hooks"];
-    let (mut child, _active) = crate::support::upgrade_test_command(&args);
+    let (mut child, _active) = crate::support::upgrade_test_command(work.path(), &args);
     let out = child
         .args(args)
-        .current_dir(work.path())
         .env("HOME", f.home.path())
         .env("USERPROFILE", f.home.path())
         .env("CARGO_HOME", f.home.path().join(".cargo"))
@@ -437,12 +436,11 @@ fn finish_global_row(f: &Fixture) -> Value {
         .clone()
 }
 
-/// `upgrade --dry-run --json`'s `global_store` preview (the source repo is
-/// the cwd, as upgrade requires).
+/// `upgrade --dry-run --json`'s `global_store` preview.
 fn dry_run_global_preview(f: &Fixture) -> Value {
-    let out = crate::support::upgrade_child()
+    let source = crate::support::upgrade_source();
+    let out = crate::support::upgrade_child(source.path())
         .args(["upgrade", "--dry-run", "--json", "--no-gc", "--no-hooks"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("HOME", f.home.path())
         .env("USERPROFILE", f.home.path())
         .env("CARGO_HOME", f.home.path().join(".cargo"))

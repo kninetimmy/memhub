@@ -494,17 +494,25 @@ fn skill_resync_additive_idempotent_and_conservative() {
     unsafe { std::env::remove_var("HOME") };
 }
 
+// The preview must see the same shipped files as the preceding real sync.
+fn copy_templates(from: &Path, to: &Path) {
+    std::fs::create_dir(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_templates(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 #[test]
 fn hibernated_wrappers_are_reported_without_mutation() {
-    let _env_guard = crate::support::env_lock();
-
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let home = tempdir().expect("home tempdir");
-    unsafe {
-        std::env::set_var("HOME", home.path());
-        std::env::remove_var("USERPROFILE");
-    }
-
     let seeded = b"pre-existing wrapper";
     for name in ["metrics", "viz"] {
         for path in installed_wrapper_paths(home.path(), name) {
@@ -513,6 +521,11 @@ fn hibernated_wrappers_are_reported_without_mutation() {
         }
     }
 
+    let env_guard = crate::support::env_lock();
+    unsafe {
+        std::env::set_var("HOME", home.path());
+        std::env::remove_var("USERPROFILE");
+    }
     for dry in [true, false] {
         let report = sync_skills(repo, dry);
         // A leftover viz wrapper is an orphan in every build.
@@ -534,10 +547,13 @@ fn hibernated_wrappers_are_reported_without_mutation() {
         }
     }
 
+    // Restore the parent environment before the two child-only previews.
+    drop(env_guard);
     if !cfg!(feature = "metrics") {
-        let output = crate::support::upgrade_child()
+        let source = crate::support::upgrade_source();
+        copy_templates(&repo.join("templates"), &source.path().join("templates"));
+        let output = crate::support::upgrade_child(source.path())
             .args(["upgrade", "--dry-run", "--json", "--no-gc"])
-            .current_dir(repo)
             .env("HOME", home.path())
             .env_remove("USERPROFILE")
             .env("CARGO_HOME", home.path().join(".cargo"))
@@ -565,9 +581,8 @@ fn hibernated_wrappers_are_reported_without_mutation() {
             "JSON must provide safe manual remediation: {json}"
         );
 
-        let output = crate::support::upgrade_child()
+        let output = crate::support::upgrade_child(source.path())
             .args(["upgrade", "--dry-run", "--no-gc"])
-            .current_dir(repo)
             .env("HOME", home.path())
             .env_remove("USERPROFILE")
             .env("CARGO_HOME", home.path().join(".cargo"))
@@ -582,6 +597,4 @@ fn hibernated_wrappers_are_reported_without_mutation() {
             "human output must provide safe manual remediation: {stdout}"
         );
     }
-
-    unsafe { std::env::remove_var("HOME") };
 }

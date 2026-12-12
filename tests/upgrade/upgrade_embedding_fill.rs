@@ -16,10 +16,9 @@ use serde_json::Value;
 use tempfile::{Builder, TempDir, tempdir};
 
 fn memhub(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    let (mut child, _active) = crate::support::upgrade_test_command(args);
+    let (mut child, _active) = crate::support::upgrade_test_command(cwd, args);
     child
         .args(args)
-        .current_dir(cwd)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("CARGO_HOME", home.join(".cargo"))
@@ -112,15 +111,16 @@ fn index_status(repo: &Path, home: &Path) -> Value {
         .expect("index status json")
 }
 
-/// `upgrade --dry-run --json`, run from the source repo as upgrade requires.
+/// `upgrade --dry-run --json` over the selected fixtures.
 fn dry_run(home: &Path, also: &[&Path]) -> Value {
+    let source = crate::support::upgrade_source();
     let mut args = vec!["upgrade", "--dry-run", "--json", "--no-gc", "--no-hooks"];
     let roots: Vec<String> = also.iter().map(|p| p.display().to_string()).collect();
     for r in &roots {
         args.push("--also");
         args.push(r);
     }
-    let stdout = ok(Path::new(env!("CARGO_MANIFEST_DIR")), home, &args);
+    let stdout = ok(source.path(), home, &args);
     serde_json::from_str(stdout.lines().next().expect("json line"))
         .unwrap_or_else(|e| panic!("{e}: {stdout}"))
 }

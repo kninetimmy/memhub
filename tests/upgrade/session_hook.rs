@@ -288,8 +288,8 @@ fn upgrade_env(cmd: &mut Command, home: &Path) {
 }
 
 fn upgrade(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    let (mut cmd, _active) = crate::support::upgrade_test_command(args);
-    cmd.arg("upgrade").args(args).current_dir(cwd);
+    let (mut cmd, _active) = crate::support::upgrade_test_command(cwd, args);
+    cmd.arg("upgrade").args(args);
     upgrade_env(&mut cmd, home);
     let out = cmd.output().expect("spawn upgrade");
     assert!(
@@ -323,7 +323,8 @@ fn upgrade_report_covers_no_hooks_dry_run_and_install() {
     // The finish phase (the part that installs hooks) and the dry-run
     // preview, driven through the real binary with a throwaway HOME.
     let home = tempdir().expect("home");
-    let work = tempdir().expect("work dir");
+    let source = crate::support::upgrade_source();
+    let repo = source.path();
     let claude = home.path().join(".claude").join("settings.json");
     let codex = home.path().join(".codex").join("hooks.json");
     let pair = |a: &str, b: &str| vec![("claude".into(), a.into()), ("codex".into(), b.into())];
@@ -331,17 +332,11 @@ fn upgrade_report_covers_no_hooks_dry_run_and_install() {
     std::fs::create_dir_all(codex.parent().unwrap()).expect("mk .codex");
 
     // Criterion 8: --no-hooks touches neither file.
-    let out = upgrade(
-        work.path(),
-        home.path(),
-        &["--finish", "--no-hooks", "--json"],
-    );
+    let out = upgrade(repo, home.path(), &["--finish", "--no-hooks", "--json"]);
     assert_eq!(json_hooks(&out), pair("skipped", "skipped"));
     assert!(!claude.exists() && !codex.exists());
 
-    // Criterion 8: --dry-run (from the source repo, as upgrade requires)
-    // reports the would-add rows and writes nothing.
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Criterion 8: --dry-run reports the would-add rows and writes nothing.
     let out = upgrade(repo, home.path(), &["--dry-run", "--json", "--no-gc"]);
     assert_eq!(json_hooks(&out), pair("would_add", "would_add"));
     let out = upgrade(
@@ -354,7 +349,7 @@ fn upgrade_report_covers_no_hooks_dry_run_and_install() {
 
     // Criteria 4 + 9: the real finish phase adds both and the human report
     // names each file and the Codex /hooks approval step.
-    let out = upgrade(work.path(), home.path(), &["--finish"]);
+    let out = upgrade(repo, home.path(), &["--finish"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         text.contains("hooks: claude  ~/.claude/settings.json: added SessionStart entry"),
@@ -369,7 +364,7 @@ fn upgrade_report_covers_no_hooks_dry_run_and_install() {
     assert_eq!(memhub_groups(&codex).len(), 1);
 
     // Criterion 5: a second upgrade adds no second entry.
-    let out = upgrade(work.path(), home.path(), &["--finish", "--json"]);
+    let out = upgrade(repo, home.path(), &["--finish", "--json"]);
     assert_eq!(json_hooks(&out), pair("already_present", "already_present"));
     assert_eq!(memhub_groups(&claude).len(), 1);
     assert_eq!(memhub_groups(&codex).len(), 1);
@@ -383,7 +378,7 @@ fn upgrade_report_covers_no_hooks_dry_run_and_install() {
     let out = upgrade(repo, home.path(), &["--dry-run", "--json", "--no-gc"]);
     assert_eq!(json_hooks(&out), pair("already_present", "would_update"));
     assert_eq!(std::fs::read(&codex).unwrap(), old_bytes);
-    let out = upgrade(work.path(), home.path(), &["--finish"]);
+    let out = upgrade(repo, home.path(), &["--finish"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         text.contains("hooks: codex   ~/.codex/hooks.json: updated SessionStart entry")
