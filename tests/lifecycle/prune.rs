@@ -56,6 +56,13 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        // A busy-file rollback can block another fixture's volume-root pin.
+        // Both cleanup routes share the volume, even with separate tempdirs.
+        #[cfg(windows)]
+        let _cleanup = {
+            static CLEANUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            matches!(args, ["prune", "backups" | "apply", ..]).then(|| CLEANUP.lock().unwrap())
+        };
         self.command(env!("CARGO_BIN_EXE_memhub"))
             .args(args)
             .output()
