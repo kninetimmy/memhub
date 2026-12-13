@@ -17,6 +17,7 @@ use crate::{MemhubError, Result};
 mod windows;
 
 pub(crate) const RETAIN: usize = 20;
+pub(super) const STANDALONE_RESCAN: &str = "run `memhub prune scan` again";
 const SAFETY_SLOTS: [&str; 3] = ["sync", "import", "migrations"];
 #[cfg(not(windows))]
 pub(super) const REPORT_ONLY: &str = "Backup cleanup is report-only on this platform.";
@@ -352,13 +353,14 @@ pub(super) fn delete(paths: &ProjectPaths, candidate: &str) -> Result<usize> {
             database.display()
         )));
     }
-    find_group(paths, candidate, &[])?.delete()
+    find_group(paths, candidate, &[], STANDALONE_RESCAN)?.delete()
 }
 
 pub(super) fn find_group(
     paths: &ProjectPaths,
     candidate: &str,
     protected_files: &[FileIdentity],
+    recovery: &str,
 ) -> Result<Group> {
     let (groups, warnings) = surplus(paths, protected_files)?;
     groups
@@ -367,7 +369,7 @@ pub(super) fn find_group(
         .ok_or_else(|| {
             let detail = warning(warnings).map_or_else(String::new, |w| format!("; {w}"));
             MemhubError::InvalidInput(format!(
-                "no current surplus backup candidate '{candidate}'; run `memhub prune scan` again{detail}"
+                "no current surplus backup candidate '{candidate}'; {recovery}{detail}"
             ))
         })
 }

@@ -2227,8 +2227,11 @@ can differ, including when another selected root owns an ingested source.
 An unscannable repo is unavailable with an error, never a zero count or an
 ancestor repo's results. Partial backup or similarity warnings remain in the
 summary. Scan failures do not change upgrade success or stop healthy repos'
-reports. Summaries point to `/prune` for review and change no memory rows or
-files; ordinary upgrade migration and cleanup are unchanged.
+reports. Summaries point to `/prune` for review. The reporting step changes
+no memory rows, deletes no files and takes no prune action. Even on a
+read-only connection, SQLite can create an empty write-ahead log (`-wal`),
+create a shared-memory file (`-shm`) or update read marks in that file.
+Upgrade migration and cleanup run separately, as before.
 `--no-prune-scan` bypasses scanning in both modes, including relaunches, and
 leaves the JSON `prune_scan` array empty with no text counts.
 
