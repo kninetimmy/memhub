@@ -336,14 +336,26 @@ fn matches_offer(request: &Request, item: &Item) -> bool {
 }
 
 pub fn apply(start: &Path, name: &str, host: Host) -> Result<Outcome> {
-    apply_as(start, name, host, "wrap-up")
+    apply_as(
+        start,
+        name,
+        host,
+        "wrap-up",
+        "follow the wrap-up policy: rerun `memhub prune scan --for-wrap-up --json` and get fresh approval",
+    )
 }
 
 pub fn apply_standalone(start: &Path, name: &str, host: Host) -> Result<Outcome> {
-    apply_as(start, name, host, "prune")
+    apply_as(start, name, host, "prune", backups::STANDALONE_RESCAN)
 }
 
-fn apply_as(start: &Path, name: &str, host: Host, skill: &str) -> Result<Outcome> {
+fn apply_as(
+    start: &Path,
+    name: &str,
+    host: Host,
+    skill: &str,
+    backup_recovery: &str,
+) -> Result<Outcome> {
     let paths = local_paths(start)?;
     let binding = Binding::read(&paths)?;
     let request = read_request(&paths, name)?;
@@ -413,7 +425,12 @@ fn apply_as(start: &Path, name: &str, host: Host, skill: &str) -> Result<Outcome
                 )?;
             }
             Target::Backups => {
-                let current = backups::find_group(&paths, id, &binding.protected_files(&paths)?)?;
+                let current = backups::find_group(
+                    &paths,
+                    id,
+                    &binding.protected_files(&paths)?,
+                    backup_recovery,
+                )?;
                 if !matches_offer(&request, &current.item()) {
                     return Err(stale());
                 }

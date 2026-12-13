@@ -521,6 +521,28 @@ fn wrapup_apply_dismisses_only_the_selected_pair_and_does_not_rerun_the_scan() {
 }
 
 #[test]
+fn stale_backup_requests_point_to_the_correct_scan() {
+    let f = Fixture::new();
+    let dir = f.backups("ordinary", 22);
+    let report = scan(&f);
+    write(&f, &request(&report, &items(&report)[0], "keep"));
+    fs::write(dir.join("00.bak"), b"changed").unwrap();
+
+    let wrapup = f.run(APPLY);
+    let error = String::from_utf8_lossy(&wrapup.stderr);
+    assert!(!wrapup.status.success());
+    assert!(
+        error.contains("memhub prune scan --for-wrap-up --json"),
+        "{error}"
+    );
+    assert!(error.contains("fresh approval"), "{error}");
+
+    let standalone = f.run(&[APPLY, &["--standalone"]].concat());
+    assert!(!standalone.status.success());
+    assert!(String::from_utf8_lossy(&standalone.stderr).contains("run `memhub prune scan` again"));
+}
+
+#[test]
 fn wrapup_apply_reuses_exact_backup_groups_and_preserves_safety_slots() {
     let f = Fixture::new();
     let keep = f.backups("sync", 25);
