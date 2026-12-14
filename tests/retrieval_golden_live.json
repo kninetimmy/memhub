@@ -1954,9 +1954,18 @@
           "body_contains": [
             "replacement link and retrieval demotion"
           ]
+        },
+        {
+          "source_type": "doc_chunk",
+          "title_contains": [
+            " > Retrieval"
+          ],
+          "body_contains": [
+            "superseded row is kept, as in ranked results"
+          ]
         }
       ],
-      "notes": "answer: decision 145; also: arch_section Write trust and host workflow. category: paraphrase"
+      "notes": "answer: decision 145; also: arch_section Write trust and host workflow, docs/reference/operations.md > Retrieval (\"Rows named by number\"). category: paraphrase"
     },
     {
       "id": "semantic-os-agnostic",
@@ -2138,9 +2147,18 @@
             "Recall's default rerank cutoff"
           ],
           "body_contains": []
+        },
+        {
+          "source_type": "decision",
+          "title_contains": [
+            "memhub eval retrieval is read-only"
+          ],
+          "body_contains": [
+            "returns a Recall@K plus per-query outcome bundle"
+          ]
         }
       ],
-      "notes": "answer: decision 36; also: fact 105, decision 240. category: two-part"
+      "notes": "answer: decision 36; also: fact 105, decision 240, decision 51 (metric). category: two-part"
     },
     {
       "id": "two-hook-size-and-agents",
@@ -2491,9 +2509,18 @@
             "CLAUDE.md and AGENTS.md teach"
           ],
           "body_contains": []
+        },
+        {
+          "source_type": "decision",
+          "title_contains": [
+            "The ask-before-/reindex safety gate"
+          ],
+          "body_contains": [
+            "same surface-it-and-ask gate as stale_embeddings"
+          ]
         }
       ],
-      "notes": "answer: decision 29; also: decision 126, decision 50. category: vocabulary mismatch"
+      "notes": "answer: decision 29; also: decision 126, decision 50, decision 238. category: vocabulary mismatch"
     },
     {
       "id": "vm-random-strings-confident",
@@ -2897,7 +2924,19 @@
         "retrieval.live-eval-not-comparable"
       ],
       "body_contains": [],
-      "notes": "answer: fact 56. category: vocabulary mismatch"
+      "also_accept": [
+        {
+          "source_type": "doc_chunk",
+          "title_contains": [
+            " > Retrieval"
+          ],
+          "body_contains": [
+            "The hermetic set seeds",
+            "real distractors"
+          ]
+        }
+      ],
+      "notes": "answer: fact 56; also: docs/reference/operations.md > Retrieval (\"Live golden set\"). category: vocabulary mismatch"
     },
     {
       "id": "vm-obscurely-named-ruling",
@@ -3184,7 +3223,19 @@
       "body_contains": [
         "excluded from `memhub export`"
       ],
-      "notes": "answer: docs/reference/operations.md > Doc Ingestion. category: doc chunk"
+      "also_accept": [
+        {
+          "source_type": "doc_chunk",
+          "title_contains": [
+            "What is NOT in the export"
+          ],
+          "body_contains": [
+            "Ingested documents",
+            "re-ingest source"
+          ]
+        }
+      ],
+      "notes": "answer: docs/reference/operations.md > Doc Ingestion; also: docs/reference/export-format.md > What is NOT in the export. category: doc chunk"
     },
     {
       "id": "doc-locate-no-refresh",
@@ -3586,7 +3637,19 @@
         "SQLite DB is authoritative",
         "generated local view"
       ],
-      "notes": "answer: arch_section Purpose. category: architecture section"
+      "also_accept": [
+        {
+          "source_type": "doc_chunk",
+          "title_contains": [
+            "Product and architecture context"
+          ],
+          "body_contains": [
+            "project.sqlite is the source of truth",
+            "Rendered Markdown is generated output"
+          ]
+        }
+      ],
+      "notes": "answer: arch_section Purpose; also: \"2026-07-13 Codex Orch audit\" (not in this repository) > Product and architecture context. category: architecture section"
     },
     {
       "id": "arch-ci-lanes",
