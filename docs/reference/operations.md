@@ -1119,7 +1119,19 @@ out to keyword-only recall; an fts repo writes no embeddings.
 
 **Switching modes is non-destructive.** `fts → hybrid` needs one `memhub index rebuild`; `hybrid → fts` just stops consulting embeddings.
 
-**Rows without a vector are reported (issue #382).** Opening a DB never loads the embedding model, so rows can exist with no vector for the active model: architecture sections derived by migration 0025, rows written while the repo was in fts mode, or global-store rows written from an fts repo. Hybrid recall adds a `missing_embeddings` warning stating how many rows lack one and naming `/reindex` (`memhub index rebuild`); it counts the whole repo store and, when the repo is opted into machine-global memory and recall searches the global store (not skipped for a schema mismatch), the global store's rows too (issue #392; before, it counted the repo store only), while `stale_embeddings` (unchanged) counts only the candidates of that recall, so a recall can carry both. `memhub doctor`'s `embeddings_freshness` check states the same count. `memhub upgrade` fills these rows (see "Machine-wide upgrade"). The `stale_embeddings` safety gate covers both kinds: an agent surfaces either warning and asks the user before invoking `/reindex` (before this change the gate named `stale_embeddings` alone). Before this change nothing reported a row that had no vector unless it happened to be an FTS candidate.
+**Rows without a vector are reported (issue #382).** Opening a DB never loads
+the embedding model. Architecture sections derived by migration 0025, rows
+written in FTS mode and global rows written from an FTS repo may therefore
+lack a vector for the active model.
+
+Hybrid recall reports `missing_embeddings` across the repo and, when searched,
+the global store (issue #392). It counts rows outside the current query's
+candidates, but excludes retired facts and archived document chunks. The
+candidate-only `stale_embeddings` warning can appear alongside it.
+`memhub doctor` checks the repo's full stored inventory, including those
+hidden rows. `memhub upgrade` fills missing vectors for stored rows.
+For either warning, an agent must surface it and ask before invoking
+`/reindex` (`memhub index rebuild`).
 
 `memhub index rebuild` leaves each store holding vectors only for the bundled model: it re-embeds every row and deletes vectors written under any other model name. In a repo opted in to machine-global memory it does the same to the global store (the output reports both stores' counts); in a repo not opted in the global store is not touched. If the global half fails for any reason (a store this binary refuses, a corrupt file, or an unresolvable home directory), the repo store, already committed, still has its counts reported: in `--json` `global` is null and `global_error` carries the message, the human output shows the message once, and the command exits non-zero. Re-running the rebuild retries both stores. The code index does the same on its next hybrid refresh: chunks whose only vector is from another model or dimension are re-embedded and the foreign vectors removed.
 
@@ -2572,7 +2584,8 @@ in the index. They still contribute to the BM25 corpus statistics used to
 score other hits. This applies in both keyword-only and hybrid recall.
 The candidate-based `stale_embeddings` check now sees the filtered pool,
 including when checking for corrupt vectors. The store-wide
-`missing_embeddings` count still includes rows out of circulation.
+`missing_embeddings` warning excludes retired facts and archived chunks
+from both the missing count and the total, even outside the candidate set.
 
 - **Retire a fact:** `memhub fact retire <id-or-key> --reason <text>`.
   `memhub fact list --include-retired` shows its retirement time and reason;

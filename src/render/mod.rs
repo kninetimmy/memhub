@@ -45,6 +45,7 @@ struct RenderSnapshot {
     decisions: Vec<Decision>,
     tasks: Vec<Task>,
     facts: Vec<Fact>,
+    all_facts_retired: bool,
     stale_fact_count: i64,
     open_task_count: i64,
     recent_session_notes: Vec<SessionNote>,
@@ -209,6 +210,7 @@ fn build_snapshot(
             row.get(0)
         })?;
 
+    let (facts, all_facts_retired) = crate::commands::fact::list_for_display(conn, false)?;
     Ok(RenderSnapshot {
         project_name: project_name.to_string(),
         generated_at,
@@ -217,7 +219,8 @@ fn build_snapshot(
         arch: load_latest_narrative(conn, "project_arch")?,
         decisions: load_decisions(conn)?,
         tasks: load_tasks(conn)?,
-        facts: crate::commands::fact::list_in_conn(conn, false)?,
+        facts,
+        all_facts_retired,
         stale_fact_count: count_stale_facts(conn)?,
         open_task_count: count_open_tasks(conn)?,
         recent_session_notes: load_recent_session_notes(conn)?,
@@ -657,7 +660,9 @@ fn format_ledger_md(s: &RenderSnapshot) -> String {
     }
 
     out.push_str("## Facts\n\n");
-    if s.facts.is_empty() {
+    if s.all_facts_retired {
+        out.push_str(&format!("_{}_\n\n", crate::commands::fact::ALL_RETIRED));
+    } else if s.facts.is_empty() {
         out.push_str("_No facts recorded._\n\n");
     } else {
         out.push_str(&format!(
@@ -1020,6 +1025,7 @@ mod tests {
             arch: None,
             decisions: Vec::new(),
             tasks: Vec::new(),
+            all_facts_retired: false,
             stale_fact_count: 0,
             open_task_count: 0,
             recent_session_notes: Vec::new(),

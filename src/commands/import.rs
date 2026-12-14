@@ -56,6 +56,17 @@ pub struct ImportSummary {
 pub fn run(start: &Path, source: &Path, force: bool) -> Result<ImportSummary> {
     let raw = fs::read_to_string(source)?;
     let payload = decode(&raw)?;
+    for fact in &payload.facts {
+        if fact.retired_at.is_none() && fact.retired_reason.is_none() {
+            continue;
+        }
+        if !nonblank(fact.retired_at.as_deref()) || !nonblank(fact.retired_reason.as_deref()) {
+            return Err(MemhubError::InvalidInput(format!(
+                "fact {} has invalid retirement metadata: expected nonblank retired_at and retired_reason",
+                fact.base.id
+            )));
+        }
+    }
     for task in &payload.tasks {
         validate_task_undo(task)?;
     }
@@ -305,8 +316,11 @@ fn insert_decisions(tx: &Transaction<'_>, rows: &[v1::Decision]) -> Result<()> {
     Ok(())
 }
 
+fn nonblank(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.trim().is_empty())
+}
+
 fn validate_task_undo(task: &v2::Task) -> Result<()> {
-    let nonblank = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
     let invalid = |detail: &str| {
         MemhubError::InvalidInput(format!("task {} has invalid {detail}", task.base.id))
     };

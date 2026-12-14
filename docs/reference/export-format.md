@@ -71,9 +71,10 @@ remain valid after restore.
 }
 ```
 
-In version `2`, retired facts also carry `retired_at` (UTC timestamp)
-and `retired_reason`. Version `1` did not carry these fields and restores
-facts as non-retired; absent fields in version `2` are treated as null.
+In version `2`, retired facts require both `retired_at` (UTC timestamp)
+and `retired_reason`. Import rejects a missing or blank member of the pair
+before opening the target, even with `--force`. If both fields are absent
+or null, the fact is active. Version `1` restores facts as non-retired.
 
 ### Decision
 

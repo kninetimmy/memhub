@@ -22,8 +22,8 @@ use crate::retrieval::embeddings::{
     EMBEDDING_DIMENSION, EMBEDDING_MODEL_NAME, embed_batch, embed_one,
 };
 use crate::retrieval::persist::{
-    SourceType, arch_section_embed_text, decision_embed_text, doc_chunk_embed_text,
-    fact_embed_text, note_embed_text, task_embed_text,
+    SourceType, arch_section_embed_text, count_lacking_for_recall, decision_embed_text,
+    doc_chunk_embed_text, fact_embed_text, note_embed_text, task_embed_text,
 };
 use crate::retrieval::rerank;
 use crate::retrieval::util::{
@@ -373,13 +373,11 @@ pub fn recall_with(ctx: &db::ProjectContext, options: RecallOptions) -> Result<R
     // vector can never be a vector candidate, so only this count reveals it.
     // The global store joins the count below when this recall searches it.
     let mut lacking_counts = if resolved.mode == RetrievalMode::Hybrid {
-        Some(crate::retrieval::persist::count_lacking_embeddings(
-            &ctx.conn,
-        )?)
+        Some(count_lacking_for_recall(&ctx.conn)?)
     } else {
         None
     };
-    let mut global_lacking = 0;
+    let mut scope = "in this repo";
     let mut doc_chunk_total = repo.doc_chunk_total;
     let mut explain = repo.explain;
     let repo_excluded = repo.excluded;
@@ -397,8 +395,8 @@ pub fn recall_with(ctx: &db::ProjectContext, options: RecallOptions) -> Result<R
         candidate_count += g.candidate_count;
         warnings.extend(g.warnings);
         if let Some((lacking, total)) = &mut lacking_counts {
-            let (gl, gt) = crate::retrieval::persist::count_lacking_embeddings(&gctx.conn)?;
-            global_lacking = gl;
+            let (gl, gt) = count_lacking_for_recall(&gctx.conn)?;
+            scope = "in this repo and the global store";
             *lacking += gl;
             *total += gt;
         }
@@ -412,18 +410,13 @@ pub fn recall_with(ctx: &db::ProjectContext, options: RecallOptions) -> Result<R
     }
 
     if let Some((lacking, total)) = lacking_counts.filter(|(lacking, _)| *lacking > 0) {
-        let scope = if global_lacking > 0 {
-            "in this repo and the global store"
-        } else {
-            "in this repo"
-        };
         warnings.push(RecallWarning {
             kind: "missing_embeddings".to_string(),
             stale_count: lacking,
             total_count: total,
             reason: format!(
                 "{lacking} of {total} row(s) {scope} have no {EMBEDDING_MODEL_NAME} \
-                 embedding, so only keyword matching can find them"
+                 embedding and cannot match by vector similarity"
             ),
             fix: "Run /reindex (memhub index rebuild) to embed them.".to_string(),
         });

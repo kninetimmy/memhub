@@ -435,10 +435,10 @@ fn unusable_imported_targets_stay_reviewable_without_corrective_commands() {
     let f = fixture();
     f.db()
         .execute_batch(&format!(
-            "INSERT INTO facts(id,key,value,verified_at,retired_at) VALUES
-               (-1,'database','{CLAIM}',CURRENT_TIMESTAMP,NULL),
-               (1,'datastore','{CLAIM}',CURRENT_TIMESTAMP,NULL),
-               (2,'old','{CLAIM}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+            "INSERT INTO facts(id,key,value,verified_at,retired_at,retired_reason) VALUES
+               (-1,'database','{CLAIM}',CURRENT_TIMESTAMP,NULL,NULL),
+               (1,'datastore','{CLAIM}',CURRENT_TIMESTAMP,NULL,NULL),
+               (2,'old','{CLAIM}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'obsolete');
              INSERT INTO tasks(id,title) VALUES (-1,'{CLAIM}');
              INSERT INTO decisions(id,title,rationale,decided_at) VALUES
                (1,'Adopt Postgres as the datastore','{CLAIM}','2025-01-01'),

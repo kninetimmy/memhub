@@ -214,6 +214,35 @@ fn recall_skips_a_non_sqlite_global_file() {
 }
 
 #[test]
+fn pre_lifecycle_global_store_rejects_dropped_tasks_until_migrated() {
+    let f = fixture();
+    let (head, _) = f.schema_state();
+    Connection::open(f.global_db())
+        .unwrap()
+        .execute("INSERT INTO tasks(id, title) VALUES (1, 'legacy')", [])
+        .unwrap();
+    let mut version = head.clone();
+    while version.as_str() > "0025_arch_sections" {
+        version = make_ledger_older(&f, &version);
+    }
+    assert_eq!(version, "0025_arch_sections");
+    assert_recall_skips(&f, &[&version, &head], "memhub upgrade");
+
+    let drop_task = "UPDATE tasks SET status = 'dropped' WHERE id = 1";
+    {
+        let conn = Connection::open(f.global_db()).unwrap();
+        let error = conn.execute(drop_task, []).unwrap_err();
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        );
+    }
+    f.ok(&["global", "enable"]);
+    let conn = Connection::open(f.global_db()).unwrap();
+    assert_eq!(conn.execute(drop_task, []).unwrap(), 1);
+}
+
+#[test]
 fn global_reads_leave_an_older_store_untouched() {
     let f = fixture();
     let (head, _) = f.schema_state();
@@ -380,20 +409,23 @@ fn remove_last_migration(conn: &Connection, head: &str) -> String {
         conn.execute("DROP TABLE prune_dismissals", [])
             .expect("undo prune dismissal table");
     } else if head == "0026_memory_lifecycle" {
-        // 0026 adds columns with ALTER TABLE, so omitting the ledger entry
-        // alone would leave an impossible fixture with duplicate columns.
-        conn.execute_batch(
+        // Dropping columns alone leaves the widened status CHECK. Reuse the
+        // original table, index and trigger definitions for the old fixture.
+        conn.execute_batch(concat!(
             "ALTER TABLE facts DROP COLUMN retired_at;
              ALTER TABLE facts DROP COLUMN retired_reason;
              ALTER TABLE documents DROP COLUMN archived_at;
              ALTER TABLE documents DROP COLUMN archived_reason;
-             ALTER TABLE tasks DROP COLUMN dropped_reason;
-             ALTER TABLE tasks DROP COLUMN pre_drop_status;
-              ALTER TABLE tasks DROP COLUMN pre_drop_updated_at;
-              ALTER TABLE tasks DROP COLUMN pre_keep_updated_at;
-              ALTER TABLE tasks DROP COLUMN kept_at;",
-        )
-        .expect("remove the new columns from the fixture");
+             CREATE TEMP TABLE legacy_tasks AS
+                SELECT id, project_id, title, status, notes, created_at, updated_at FROM tasks;
+             DROP TABLE tasks;",
+            include_str!("../../migrations/0001_initial.sql"),
+            "INSERT INTO tasks SELECT * FROM legacy_tasks;
+             DROP TABLE legacy_tasks;",
+            include_str!("../../migrations/0009_retrieval_indexes.sql"),
+            include_str!("../../migrations/0010_embeddings_delete_triggers.sql"),
+        ))
+        .expect("restore the pre-lifecycle schema");
     }
     conn.execute("DELETE FROM schema_migrations WHERE version = ?1", [head])
         .expect("drop newest migration row");
