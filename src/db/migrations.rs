@@ -804,11 +804,24 @@ mod tests {
         conn.execute_batch(
             "UPDATE facts SET retired_at = CURRENT_TIMESTAMP, retired_reason = 'obsolete' WHERE id = 13;
              UPDATE documents SET archived_at = CURRENT_TIMESTAMP, archived_reason = 'old' WHERE id = 17;
-             UPDATE tasks SET title = 'revised', status = 'dropped' WHERE id = 7;
+             UPDATE tasks SET title = 'revised', status = 'dropped', dropped_reason = 'obsolete' WHERE id = 7;
              INSERT INTO tasks(title) VALUES ('fresh');",
         )
         .unwrap();
-        assert_ne!(LogicalVersion::read(&conn).unwrap(), baseline);
+        let after_drop = LogicalVersion::read(&conn).unwrap();
+        assert_ne!(after_drop, baseline);
+
+        // Isolate lifecycle metadata from changes to ordinary task fields.
+        conn.execute(
+            "UPDATE tasks SET dropped_reason = 'duplicate' WHERE id = 7",
+            [],
+        )
+        .unwrap();
+        assert_ne!(
+            LogicalVersion::read(&conn).unwrap().digest,
+            after_drop.digest,
+            "changing only the drop reason must change the sync digest"
+        );
         assert_eq!(
             count("SELECT COUNT(*) FROM tasks_fts WHERE tasks_fts MATCH 'legacy'"),
             2

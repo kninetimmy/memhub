@@ -158,6 +158,20 @@ fn tools_list_exposes_full_tool_surface() {
         assert!(!names.contains(name), "{name} must stay CLI-only");
     }
 
+    let list_tasks = tools
+        .iter()
+        .find(|tool| tool["name"] == "list_tasks")
+        .expect("list_tasks tool");
+    for description in [
+        &list_tasks["description"],
+        &list_tasks["inputSchema"]["properties"]["status"]["description"],
+    ] {
+        assert!(
+            description.as_str().is_some_and(|d| d.contains("dropped")),
+            "list_tasks must advertise the dropped status: {description}"
+        );
+    }
+
     // Issue #318: `recall` advertises an optional boolean `explain`
     // parameter with a description of what it reports.
     let recall = tools
@@ -2205,7 +2219,7 @@ fn tool_requests_still_require_stdio_initialize() {
     let mut stdin = child.stdin.take().unwrap();
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
     writeln!(stdin, "{list}").unwrap();
-    drop(stdin);
+    // Keep stdin open so EOF cannot masquerade as refusal of the request.
     if child
         .wait_timeout(Duration::from_secs(60))
         .unwrap()
@@ -2213,8 +2227,9 @@ fn tool_requests_still_require_stdio_initialize() {
     {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("server did not close after a pre-initialize tool request");
+        panic!("server did not reject the pre-initialize tool request while stdin was open");
     }
+    drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
