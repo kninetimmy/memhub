@@ -91,13 +91,13 @@ pub(crate) fn serve_bound_with_profile(
 ) -> crate::Result<()> {
     let server = MemhubServer::try_new_with_profile(start, memory_root, code_root, profile)?;
 
-    // Independent of the tokio runtime below, so it never delays or
-    // blocks serve startup.
-    std::thread::spawn(warm_models);
-
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+
+    // Keep startup responsive, but let runtime shutdown wait for warm-up
+    // before process exit tears down ONNX's global state.
+    runtime.spawn_blocking(warm_models);
 
     runtime.block_on(async move {
         let transport = PreInitializeTolerance {

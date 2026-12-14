@@ -371,9 +371,15 @@ fn replay_with_serve_args(
     }
 
     drop(stdin);
-    let _ = child.wait_timeout(Duration::from_secs(2));
-    let _ = child.kill();
-    let _ = child.wait();
+    // A complete set of replies can still be followed by a crash during shutdown.
+    let Some(status) = child
+        .wait_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .expect("wait for memhub serve")
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("memhub serve did not exit after stdin closed");
+    };
     reader.join().expect("join MCP stdout reader");
     let mut stderr = String::new();
     child
@@ -382,6 +388,10 @@ fn replay_with_serve_args(
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
+    assert!(
+        status.success(),
+        "memhub serve exited with {status}: {stderr}"
+    );
     assert!(
         !stderr.contains("unmapped client name"),
         "known MCP client emitted an alias warning: {stderr}"
