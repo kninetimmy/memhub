@@ -2205,7 +2205,7 @@ fn tool_requests_still_require_stdio_initialize() {
     let mut stdin = child.stdin.take().unwrap();
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
     writeln!(stdin, "{list}").unwrap();
-    drop(stdin);
+    // Keep stdin open so EOF cannot masquerade as refusal of the request.
     if child
         .wait_timeout(Duration::from_secs(60))
         .unwrap()
@@ -2213,8 +2213,9 @@ fn tool_requests_still_require_stdio_initialize() {
     {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("server did not close after a pre-initialize tool request");
+        panic!("server did not reject the pre-initialize tool request while stdin was open");
     }
+    drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
