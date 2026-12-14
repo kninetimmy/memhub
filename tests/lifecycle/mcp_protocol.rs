@@ -158,6 +158,20 @@ fn tools_list_exposes_full_tool_surface() {
         assert!(!names.contains(name), "{name} must stay CLI-only");
     }
 
+    let list_tasks = tools
+        .iter()
+        .find(|tool| tool["name"] == "list_tasks")
+        .expect("list_tasks tool");
+    for description in [
+        &list_tasks["description"],
+        &list_tasks["inputSchema"]["properties"]["status"]["description"],
+    ] {
+        assert!(
+            description.as_str().is_some_and(|d| d.contains("dropped")),
+            "list_tasks must advertise the dropped status: {description}"
+        );
+    }
+
     // Issue #318: `recall` advertises an optional boolean `explain`
     // parameter with a description of what it reports.
     let recall = tools

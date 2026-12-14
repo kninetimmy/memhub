@@ -913,7 +913,7 @@ impl MemhubServer {
 
     #[tool(
         name = "list_tasks",
-        description = "List tasks by status using indexed task lookups. Defaults to open tasks."
+        description = "List tasks by status (open, done, blocked, or dropped). Defaults to open tasks."
     )]
     async fn list_tasks(
         &self,
@@ -1314,6 +1314,7 @@ struct SearchParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 struct ListTasksParams {
+    /// Filter by task status: `open` (default), `done`, `blocked`, or `dropped`.
     status: Option<String>,
     limit: Option<usize>,
 }
