@@ -124,6 +124,9 @@ fn memory_lifecycle_facts_and_docs_leave_recall_and_return_unchanged() {
     ]);
     let facts = repo.json(&["fact", "list", "--json"]);
     assert_eq!(facts["facts"].as_array().unwrap().len(), 0);
+    let empty_list = repo.ok(&["fact", "list"]);
+    assert!(empty_list.contains("All facts are retired"), "{empty_list}");
+    assert!(empty_list.contains("--include-retired"), "{empty_list}");
     let facts = repo.json(&["fact", "list", "--include-retired", "--json"]);
     assert_eq!(facts["facts"][0]["retired_reason"], "obsolete");
     assert!(facts["facts"][0]["retired_at"].is_string());
@@ -160,6 +163,9 @@ fn memory_lifecycle_facts_and_docs_leave_recall_and_return_unchanged() {
     for path in ["PROJECT.md", "PROJECT_LEDGER.md"] {
         let rendered = fs::read_to_string(repo.path().join(".memhub/rendered").join(path)).unwrap();
         assert!(!rendered.contains("kwamak old value"), "{path}: {rendered}");
+        if path == "PROJECT_LEDGER.md" {
+            assert!(rendered.contains("All facts are retired"), "{rendered}");
+        }
     }
     repo.fails_with(
         &["fact", "add", "kwamak", "replacement"],

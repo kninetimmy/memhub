@@ -617,7 +617,9 @@ pub fn run(cli: Cli) -> Result<()> {
                 json: as_json,
                 include_retired,
             } => {
-                let facts = commands::fact::list_with_retired(&cwd, include_retired)?;
+                let ctx = crate::db::open_project(&cwd)?;
+                let (facts, all_retired) =
+                    commands::fact::list_for_display(&ctx.conn, include_retired)?;
                 if as_json {
                     let payload = json!({
                         "facts": facts
@@ -642,6 +644,8 @@ pub fn run(cli: Cli) -> Result<()> {
                             .collect::<Vec<_>>(),
                     });
                     println!("{payload}");
+                } else if all_retired {
+                    println!("{}", commands::fact::ALL_RETIRED);
                 } else if facts.is_empty() {
                     println!("No facts recorded.");
                 } else {

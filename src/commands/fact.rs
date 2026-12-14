@@ -315,7 +315,25 @@ pub fn list_with_retired(start: &Path, include_retired: bool) -> Result<Vec<Fact
     list_in_conn(&ctx.conn, include_retired)
 }
 
-pub(crate) fn list_in_conn(conn: &Connection, include_retired: bool) -> Result<Vec<Fact>> {
+pub(crate) const ALL_RETIRED: &str =
+    "All facts are retired. Use `memhub fact list --include-retired` to see them.";
+
+pub(crate) fn list_for_display(
+    conn: &Connection,
+    include_retired: bool,
+) -> Result<(Vec<Fact>, bool)> {
+    let facts = list_in_conn(conn, include_retired)?;
+    let all_retired = !include_retired
+        && facts.is_empty()
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM facts WHERE project_id = 1 AND retired_at IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+    Ok((facts, all_retired))
+}
+
+fn list_in_conn(conn: &Connection, include_retired: bool) -> Result<Vec<Fact>> {
     let mut stmt = conn.prepare(
         "SELECT id, key, value, source, verified_at, created_at,
                 CASE
