@@ -2905,8 +2905,9 @@ apply nor dismissal trusts cached scores.
 `memhub status` counts only those four categories, not similarity matches.
 Dismissal resolves model-free matches first, in a read snapshot. Only
 if none matches does it look for and score the requested similarity pair.
-After the usual maintained open, no writer transaction starts for an
-unmatched ID. Before recording a dismissal, the writer transaction
+`prune dismiss` skips routine maintenance when opening the database.
+It rejects unmatched IDs before starting a write transaction.
+Before recording a dismissal, the write transaction
 revalidates eligibility and the fingerprint of only the matched rows
 and applicable file or backup directory. Changes to that state refuse
 the old ID.
