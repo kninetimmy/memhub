@@ -629,7 +629,7 @@ fn visit_documents(
                 let action = if conflict {
                     Err("multiple stored documents match the source path.")
                 } else {
-                    re_ingest_action("re_ingest", &on_disk, &path, command_path.as_deref(), &title)
+                    re_ingest_action(&on_disk, &path, command_path.as_deref(), &title)
                 };
                 match action {
                     Ok(action) => (reason.into(), Some(action)),
@@ -681,7 +681,6 @@ fn visit_documents(
 }
 
 fn re_ingest_action(
-    action: &'static str,
     file: &DocumentFile,
     recorded: &str,
     command_path: Option<&str>,
@@ -724,7 +723,7 @@ fn re_ingest_action(
             );
         }
     }
-    Ok(Action::new(action, args))
+    Ok(Action::new("re_ingest", args))
 }
 
 #[cfg(windows)]
