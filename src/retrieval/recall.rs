@@ -1040,15 +1040,19 @@ struct MergedPool {
 /// Rows are taken from the vector-similarity ranking and the FTS ranking in
 /// turn (vector first), each skipping rows already taken, until
 /// `rerank_candidate_pool` rows are chosen or both rankings run out; when one
-/// ranking runs out the other fills the remaining slots. So every row in the
-/// top half (rounded down) of either ranking is chosen whatever its blended
+/// ranking runs out the other fills the remaining slots. So every eligible row
+/// in the top half (rounded down) of either ranking is chosen whatever its blended
 /// score. Each ranking applies the stale, superseded and age-decay
 /// adjustments of the blended score (`ScoredHit::{vector,fts}_rank`), the
 /// stale and superseded penalties at about half their blended strength (see
 /// `score`).
-/// Default-included doc chunks stop being eligible once
-/// `rerank_doc_cap` of them are chosen. The result keeps the input order.
-fn select_rerank_pool(opts: &ResolvedOptions, hits: Vec<ScoredHit>) -> Vec<ScoredHit> {
+/// For caller variants, share document slots between the two rankings
+/// independently of non-document rows. The result keeps the input order.
+fn select_rerank_pool(
+    opts: &ResolvedOptions,
+    hits: Vec<ScoredHit>,
+    is_variant: bool,
+) -> Vec<ScoredHit> {
     // `hits` is already in `cmp_merged` order, so its index breaks ties.
     let ranking = |key: fn(&ScoredHit) -> Option<f64>| -> Vec<usize> {
         let mut idx: Vec<usize> = (0..hits.len())
@@ -1063,29 +1067,56 @@ fn select_rerank_pool(opts: &ResolvedOptions, hits: Vec<ScoredHit>) -> Vec<Score
         idx
     };
     let rankings = [ranking(|h| h.vector_rank), ranking(|h| h.fts_rank)];
+    let is_doc = |i: usize| hits[i].source_type == SourceType::DocChunk;
+    // A run of facts atop one ranking can let the other take every document
+    // slot. Give variants a chance to recover those docs without changing
+    // which candidates the main question and its parts would have found.
+    let doc_slots =
+        (is_variant && opts.docs_via_default && opts.rerank_doc_cap < opts.rerank_candidate_pool)
+            .then(|| interleave_rankings(&rankings, hits.len(), opts.rerank_doc_cap, is_doc));
+    let mut docs_left = opts.rerank_doc_cap;
+    let chosen = interleave_rankings(&rankings, hits.len(), opts.rerank_candidate_pool, |i| {
+        if !opts.docs_via_default || !is_doc(i) {
+            return true;
+        }
+        if let Some(slots) = &doc_slots {
+            return slots[i];
+        }
+        if docs_left == 0 {
+            return false;
+        }
+        docs_left -= 1;
+        true
+    });
+    hits.into_iter()
+        .zip(chosen)
+        .filter_map(|(hit, keep)| keep.then_some(hit))
+        .collect()
+}
+
+fn interleave_rankings(
+    rankings: &[Vec<usize>; 2],
+    hit_count: usize,
+    limit: usize,
+    mut eligible: impl FnMut(usize) -> bool,
+) -> Vec<bool> {
     let mut next = [0usize; 2];
-    let mut chosen = vec![false; hits.len()];
-    let (mut chosen_count, mut doc_count) = (0, 0);
-    'fill: while chosen_count < opts.rerank_candidate_pool {
+    let mut chosen = vec![false; hit_count];
+    let mut chosen_count = 0;
+    'fill: while chosen_count < limit {
         let mut progressed = false;
         for (ranked, cursor) in rankings.iter().zip(next.iter_mut()) {
             while let Some(&i) = ranked.get(*cursor) {
                 *cursor += 1;
-                if chosen[i] {
+                if chosen[i] || !eligible(i) {
                     continue;
-                }
-                if opts.docs_via_default && hits[i].source_type == SourceType::DocChunk {
-                    if doc_count >= opts.rerank_doc_cap {
-                        continue;
-                    }
-                    doc_count += 1;
                 }
                 chosen[i] = true;
                 chosen_count += 1;
                 progressed = true;
                 break;
             }
-            if chosen_count >= opts.rerank_candidate_pool {
+            if chosen_count >= limit {
                 break 'fill;
             }
         }
@@ -1093,10 +1124,7 @@ fn select_rerank_pool(opts: &ResolvedOptions, hits: Vec<ScoredHit>) -> Vec<Score
             break;
         }
     }
-    hits.into_iter()
-        .zip(chosen)
-        .filter_map(|(hit, keep)| keep.then_some(hit))
-        .collect()
+    chosen
 }
 
 /// Union the per-phrasing pools (each already sorted by `cmp_merged`) into
@@ -1123,10 +1151,11 @@ fn merge_phrasings(opts: &ResolvedOptions, per_phrasing: Vec<Vec<ScoredHit>>) ->
     let row_key = |h: &ScoredHit| (h.source_type, h.scope.clone(), h.source_id);
     let mut seen = HashSet::new();
     let mut best: HashMap<_, ScoredHit> = HashMap::new();
-    for mut list in per_phrasing {
+    for (index, mut list) in per_phrasing.into_iter().enumerate() {
         if will_rerank {
             seen.extend(list.iter().map(row_key));
-            list = select_rerank_pool(opts, list);
+            // Inputs are ordered main query, caller variants, then split parts.
+            list = select_rerank_pool(opts, list, (1..=opts.variants.len()).contains(&index));
         }
         for hit in list {
             match best.entry(row_key(&hit)) {
@@ -4647,7 +4676,7 @@ explainscopeprobe second.
             "row 9 is outside the blended top 4"
         );
 
-        let pool = select_rerank_pool(&opts, hits);
+        let pool = select_rerank_pool(&opts, hits, false);
         assert_eq!(pool.len(), 4);
         assert!(ids(&pool).contains(&9), "pool: {:?}", ids(&pool));
     }
@@ -4658,9 +4687,13 @@ explainscopeprobe second.
             .map(|i| fact_hit(i, Some(0.9 - 0.01 * i as f64), None))
             .collect();
         hits.extend((7..=8).map(|i| fact_hit(i, None, Some(0.5))));
-        let pool = select_rerank_pool(&pool_opts(5, 5, false), by_blended_score(hits.clone()));
+        let pool = select_rerank_pool(
+            &pool_opts(5, 5, false),
+            by_blended_score(hits.clone()),
+            false,
+        );
         assert_eq!(pool.len(), 5, "pool: {:?}", ids(&pool));
-        let pool = select_rerank_pool(&pool_opts(20, 5, false), by_blended_score(hits));
+        let pool = select_rerank_pool(&pool_opts(20, 5, false), by_blended_score(hits), false);
         assert_eq!(pool.len(), 8, "every eligible row when the pool is larger");
     }
 
@@ -4701,7 +4734,7 @@ explainscopeprobe second.
                 }
                 let mut hits = score(&rows, &scoring);
                 hits.sort_by(cmp_merged);
-                let picked = select_rerank_pool(&pool_opts(1, 5, false), hits);
+                let picked = select_rerank_pool(&pool_opts(1, 5, false), hits, false);
                 assert_eq!(
                     ids(&picked),
                     vec![2],
@@ -4728,13 +4761,33 @@ explainscopeprobe second.
             let rows = vec![row(1, 0.9, true), row(2, 0.8, false), row(3, 0.2, false)];
             let mut hits = score(&rows, &scoring);
             hits.sort_by(cmp_merged);
-            let picked = select_rerank_pool(&pool_opts(1, 5, false), hits);
+            let picked = select_rerank_pool(&pool_opts(1, 5, false), hits, false);
             assert_eq!(
                 ids(&picked),
                 vec![1],
                 "the stale row with the strongest signal keeps the slot (vector={vector})"
             );
         }
+    }
+
+    #[test]
+    fn variant_can_supply_a_semantic_doc_without_displacing_main_keyword_matches() {
+        // The vector ranking starts with two facts, while FTS starts with
+        // two documents. The third document only matches by meaning.
+        let hits = by_blended_score(vec![
+            fact_hit(1, None, Some(1.0)),
+            fact_hit(2, None, Some(0.9)),
+            doc_hit(3, Some(1.0), Some(0.2)),
+            doc_hit(4, Some(0.9), Some(0.1)),
+            doc_hit(5, None, Some(0.8)),
+        ]);
+        let mut opts = pool_opts(4, 2, true);
+        let main = merge_phrasings(&opts, vec![hits.clone()]);
+        assert_eq!(ids(&main.hits), vec![1, 2, 3, 4]);
+        opts.variants.push("another phrasing".to_string());
+        let merged = merge_phrasings(&opts, vec![hits.clone(), hits]);
+        assert_eq!(ids(&merged.hits), vec![1, 2, 3, 4, 5]);
+        assert_eq!(merged.rerank_pool_cut, 0);
     }
 
     #[test]
@@ -4750,16 +4803,18 @@ explainscopeprobe second.
                 .filter(|h| h.source_type == SourceType::DocChunk)
                 .count()
         };
-        let capped = select_rerank_pool(&pool_opts(6, 2, true), hits.clone());
-        assert_eq!(capped.len(), 6);
-        assert_eq!(docs_in(&capped), 2);
-        let uncapped = select_rerank_pool(&pool_opts(6, 2, false), hits);
-        assert_eq!(uncapped.len(), 6);
-        assert_eq!(
-            docs_in(&uncapped),
-            5,
-            "explicit source types are not capped"
-        );
+        for is_variant in [false, true] {
+            let capped = select_rerank_pool(&pool_opts(6, 2, true), hits.clone(), is_variant);
+            assert_eq!(capped.len(), 6);
+            assert_eq!(docs_in(&capped), 2);
+            let uncapped = select_rerank_pool(&pool_opts(6, 2, false), hits.clone(), is_variant);
+            assert_eq!(uncapped.len(), 6);
+            assert_eq!(
+                docs_in(&uncapped),
+                5,
+                "explicit source types are not capped"
+            );
+        }
     }
 
     #[test]
