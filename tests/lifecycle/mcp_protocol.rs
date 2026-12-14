@@ -26,18 +26,7 @@ fn memhub_bin() -> &'static str {
     env!("CARGO_BIN_EXE_memhub")
 }
 
-fn send_handshake(repo: &std::path::Path) -> Vec<Value> {
-    let mut child = Command::new(memhub_bin())
-        .arg("serve")
-        .current_dir(repo)
-        .env("MEMHUB_LOG", "off")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn memhub serve");
-
-    let stdin = child.stdin.as_mut().expect("stdin");
+fn send_handshake(repo: &Path) -> std::collections::HashMap<i64, Value> {
     let initialize = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -69,36 +58,12 @@ fn send_handshake(repo: &std::path::Path) -> Vec<Value> {
         }
     });
 
-    for msg in [&initialize, &initialized, &list_tools, &call_recall] {
-        writeln!(stdin, "{msg}").expect("write json-rpc");
-    }
-    // Close stdin so the server exits cleanly after responding.
-    drop(child.stdin.take());
-
-    let stdout = child.stdout.take().expect("stdout");
-    let mut responses = Vec::new();
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
-        let line = line.expect("read line");
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Value>(&line) {
-            Ok(v) => responses.push(v),
-            Err(_) => continue,
-        }
-        // We expect exactly 3 responses (init, tools/list, tools/call).
-        if responses.len() >= 3 {
-            break;
-        }
-    }
-
-    // Give the child a moment to exit on its own, then kill if needed.
-    let _ = child.wait_timeout(Duration::from_secs(2));
-    let _ = child.kill();
-    let _ = child.wait();
-
-    responses
+    // Closing stdin early starts the server's shutdown deadline while recall is still running.
+    replay(
+        repo,
+        &[initialize, initialized, list_tools, call_recall],
+        &[1, 2, 3],
+    )
 }
 
 #[test]
@@ -107,10 +72,7 @@ fn tools_list_exposes_full_tool_surface() {
     init::run(temp.path()).expect("init");
 
     let responses = send_handshake(temp.path());
-    let list = responses
-        .iter()
-        .find(|r| r["id"] == json!(2))
-        .expect("tools/list response");
+    let list = responses.get(&2).expect("tools/list response");
     let tools = list["result"]["tools"].as_array().expect("tools array");
 
     let names: std::collections::HashSet<String> = tools
@@ -304,10 +266,7 @@ fn recall_tool_call_round_trips_through_mcp() {
     .expect("decision");
 
     let responses = send_handshake(temp.path());
-    let call = responses
-        .iter()
-        .find(|r| r["id"] == json!(3))
-        .expect("tools/call response");
+    let call = responses.get(&3).expect("tools/call response");
     let body = &call["result"]["structuredContent"];
     let results = body["results"]
         .as_array()
