@@ -493,7 +493,7 @@ overlap rarely made the cut, and default-included doc chunks crowded it.
 Instead the pool is filled from two rankings in turn, vector similarity first
 and FTS second, each skipping rows already taken, until it holds
 `rerank_candidate_pool` distinct rows or both rankings run out; when one
-ranking runs out the other fills the remaining slots. Every row in the top
+ranking runs out the other fills the remaining slots. Every eligible row in the top
 half (rounded down) of either ranking therefore reaches the re-ranker
 whatever its blended score. Each ranking applies the same superseded and
 age-decay adjustments as the blended score, so a superseded row never
@@ -509,9 +509,14 @@ eligible pool.
 This is intended: the pool is a wide net the re-ranker then judges, and the
 penalty arithmetic is unchanged. In a default recall that includes doc chunks
 (`include_docs_in_default`, no `--source-type`), `[retrieval] rerank_doc_cap`
-(default 3) limits how many doc chunks may enter the pool; doc chunks over the
-cap are not eligible, and a recall with explicit source types, including
-`--source-type doc`, is not capped. Each pool passage is scored on its own, so
+(default 3) limits how many doc chunks may enter each phrasing's pool. For
+the main query and its split parts, the first chunks chosen take those slots.
+For each caller-supplied variant, vector and keyword search first take turns
+choosing eligible chunks from their document rankings, vector first. These
+chunks then compete with other rows for the usual pool slots. This lets a
+variant recover a semantic match when keyword hits filled the main query's
+document allowance. Explicit source types, including `--source-type doc`,
+bypass the cap. Each pool passage is scored on its own, so
 a row's `rerank_score` does not depend on which other rows are in the pool (the
 bundled model is int8 dynamic-quantized, so in a shared batch a score shifts by
 up to about 0.25 logits with its neighbours) and a large pool does not need
@@ -1318,7 +1323,7 @@ flips `[retrieval] include_docs_in_default` on in that repo's local
 config, so the user-pointed write that establishes docs also wires up
 retrieval. After that, plain `memhub recall` ranks doc chunks with facts,
 decisions and tasks in one score order (decision 235): at most `[retrieval]
-rerank_doc_cap` chunks (default 3) are re-ranked per call, and a chunk is
+rerank_doc_cap` chunks (default 3) are re-ranked per phrasing, and a chunk is
 dropped only when it scores under `[retrieval.scoring] rerank_cutoff` like
 any other row. Off-topic chunks score far below it (about −11 against about
 +1.6 for an on-topic chunk), so a UI style guide stays silent on a backend
